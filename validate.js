@@ -10,6 +10,8 @@ const PAIRS = [
   { midi: 'cpoho.mid', pdfs: ['cpoho.pdf'] },
   { midi: 'dblues.mid', pdfs: ['dblues.pdf'] },
   { midi: 'etude1.mid', pdfs: ['etude1.pdf'] },
+  // Public-domain examples kept in the repo (see example_tabs/README.md).
+  { dir: 'example_tabs/', midi: 'ode_to_joy.mid', pdfs: ['ode_to_joy.pdf'] },
 ];
 
 const RHYTHM_TOLERANCE = 0.05; // beats
@@ -152,8 +154,8 @@ function compare(ref, ours) {
 // ---------------------------------------------------------------------------
 // Running all pairs.
 
-const fetchBytes = async (name) => {
-  const r = await fetch(DIR + name);
+const fetchBytes = async (name, dir = DIR) => {
+  const r = await fetch(dir + name);
   if (!r.ok) throw new Error(`${name}: ${r.status}`);
   return r.arrayBuffer();
 };
@@ -168,7 +170,7 @@ async function run() {
   for (const pair of PAIRS) {
     let ref;
     try {
-      ref = parseMidi(await fetchBytes(pair.midi));
+      ref = parseMidi(await fetchBytes(pair.midi, pair.dir));
     } catch (e) {
       tbody.insertAdjacentHTML('beforeend', `<tr><td>${pair.midi}</td><td class="text bad" colspan="11">${e.message}</td></tr>`);
       continue;
@@ -179,7 +181,7 @@ async function run() {
       tbody.appendChild(row);
       try {
         const t0 = performance.now();
-        await loadPdf(new File([await fetchBytes(pdf)], pdf));
+        await loadPdf(new File([await fetchBytes(pdf, pair.dir)], pdf));
         const ours = parseMidi(writeMidi(lastScore).buffer);
         const c = compare(ref, ours);
         const bars = {};
