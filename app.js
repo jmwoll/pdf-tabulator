@@ -42,6 +42,7 @@ async function loadPdf(file) {
   // Hide the loader once a PDF is open; clicking the header brings it back.
   filenameEl.textContent = file.name;
   loader.open = false;
+  let barNo = 0; // bars counted so far, in page order (not playing order)
   for (let n = 1; n <= pdf.numPages; n++) {
     const page = await pdf.getPage(n);
     const viewport = page.getViewport({ scale: RENDER_SCALE });
@@ -56,10 +57,25 @@ async function loadPdf(file) {
     const ctx = canvas.getContext('2d');
     await page.render({ canvasContext: ctx, viewport }).promise;
 
-    const staffs = detectStaffs(ctx.getImageData(0, 0, canvas.width, canvas.height));
+    const ink = binarize(ctx.getImageData(0, 0, canvas.width, canvas.height));
+    const staffs = detectStaffs(ink);
+    for (const s of staffs) if (s.kind === 'tab') Object.assign(s, detectBars(ink, s));
     console.log(`page ${n}:`, staffs);
-    pageEl.appendChild(drawOverlay(canvas.width, canvas.height, staffs));
+    pageEl.appendChild(drawOverlay(canvas.width, canvas.height, staffs, barNo));
+    for (const s of staffs) if (s.bars) barNo += s.bars.length;
   }
+}
+
+// Binarize: 1 = ink, 0 = paper. The cut-off is light on purpose: a thin line
+// that falls between two pixel rows renders as two mid-grey rows.
+function binarize(img) {
+  const { width: w, height: h, data } = img;
+  const dark = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    const lum = (data[4 * i] * 299 + data[4 * i + 1] * 587 + data[4 * i + 2] * 114) / 1000;
+    dark[i] = data[4 * i + 3] >= 128 && lum < 200 ? 1 : 0;
+  }
+  return { w, h, dark };
 }
 
 // ---------------------------------------------------------------------------
@@ -70,18 +86,8 @@ async function loadPdf(file) {
 // Peaks that repeat at an even spacing form a staff: 6 lines = TAB, 5 = notation.
 // Returns [{ kind: 'tab' | 'notation', lines: [y, ...], spacing, x0, x1 }].
 
-function detectStaffs(img) {
-  const { width: w, height: h, data } = img;
-
-  // 1. Binarize: 1 = ink, 0 = paper. The cut-off is light on purpose: a thin
-  //    line that falls between two pixel rows renders as two mid-grey rows.
-  const dark = new Uint8Array(w * h);
-  for (let i = 0; i < w * h; i++) {
-    const lum = (data[4 * i] * 299 + data[4 * i + 1] * 587 + data[4 * i + 2] * 114) / 1000;
-    dark[i] = data[4 * i + 3] >= 128 && lum < 200 ? 1 : 0;
-  }
-
-  // 2. Dark pixels per row.
+function detectStaffs({ w, h, dark }) {
+  // 1. Dark pixels per row.
   const rowCount = new Uint32Array(h);
   for (let y = 0; y < h; y++) {
     let c = 0;
@@ -89,7 +95,7 @@ function detectStaffs(img) {
     rowCount[y] = c;
   }
 
-  // 3. A line row stands out sharply from the rows a few pixels above and
+  // 2. A line row stands out sharply from the rows a few pixels above and
   //    below it (text and notes don't). Merge touching rows (a line can be
   //    2-3 px thick) into one line at their center. Requiring only 15% of the
   //    page width keeps short rows of music (e.g. a half-width last row).
@@ -114,7 +120,7 @@ function detectStaffs(img) {
     if (fill(best) >= 0.6) lines.push((start + y) / 2);
   }
 
-  // 4. Group lines that follow each other at an even spacing.
+  // 3. Group lines that follow each other at an even spacing.
   const maxGap = 0.02 * h; // well above line spacing, below the gap between staffs
   const groups = [];
   let group = lines.length ? [lines[0]] : [];
@@ -130,7 +136,7 @@ function detectStaffs(img) {
   }
   if (group.length) groups.push(group);
 
-  // 5. Keep 5- and 6-line groups and find how far each staff runs horizontally:
+  // 4. Keep 5- and 6-line groups and find how far each staff runs horizontally:
   //    a column belongs to the staff if at least half its lines are dark there.
   return groups
     .filter((g) => g.length === 5 || g.length === 6)
@@ -157,8 +163,65 @@ function detectStaffs(img) {
     });
 }
 
-// Debug overlay: a box around every detected staff.
-function drawOverlay(w, h, staffs) {
+// ---------------------------------------------------------------------------
+// Bar line detection
+//
+// Inside a TAB staff, a bar line is the only mark that is inked over the full
+// height from the top to the bottom string; fret numbers and the "TAB" clef
+// are much shorter. Touching ink columns form one line; lines closer than half
+// a string spacing form a double bar line (section end, repeat).
+// Returns { barlines: [{ x0, x1, double }], bars: [{ x0, x1 }] }.
+
+function detectBars({ w, dark }, staff) {
+  const top = Math.round(staff.lines[0]);
+  const bottom = Math.round(staff.lines[staff.lines.length - 1]);
+  const need = 0.9 * (bottom - top + 1);
+
+  // 1. Columns inked over (nearly) the full staff height; merge touching columns.
+  const runs = [];
+  for (let x = staff.x0; x <= staff.x1; x++) {
+    let c = 0;
+    for (let y = top; y <= bottom; y++) c += dark[y * w + x];
+    if (c < need) continue;
+    const last = runs[runs.length - 1];
+    if (last && last.x1 === x - 1) last.x1 = x;
+    else runs.push({ x0: x, x1: x });
+  }
+
+  // 2. Merge runs that sit close together into one (double) bar line.
+  const barlines = [];
+  for (const r of runs) {
+    const last = barlines[barlines.length - 1];
+    if (last && r.x0 - last.x1 < staff.spacing / 2) {
+      last.x1 = r.x1;
+      last.double = true;
+    } else {
+      barlines.push({ x0: r.x0, x1: r.x1, double: false });
+    }
+  }
+
+  // 3. The bracket joining notation and TAB merges with the opening line of a
+  //    row; that is not a double bar line. A row of music may also not draw a
+  //    line at its start or end; use the staff edges there instead.
+  if (barlines.length && barlines[0].x0 === staff.x0) barlines[0].double = false;
+  if (!barlines.length || barlines[0].x0 - staff.x0 > staff.spacing) {
+    barlines.unshift({ x0: staff.x0, x1: staff.x0, double: false });
+  }
+  if (staff.x1 - barlines[barlines.length - 1].x1 > staff.spacing) {
+    barlines.push({ x0: staff.x1, x1: staff.x1, double: false });
+  }
+
+  // 4. Bars are the spaces between consecutive bar lines.
+  const bars = [];
+  for (let i = 1; i < barlines.length; i++) {
+    bars.push({ x0: barlines[i - 1].x1, x1: barlines[i].x0 });
+  }
+  return { barlines, bars };
+}
+
+// Debug overlay: a box around every detected staff; for TAB staffs also the
+// bar lines (red) and bar numbers, counted from firstBar + 1 in page order.
+function drawOverlay(w, h, staffs, firstBar) {
   const overlay = document.createElement('canvas');
   overlay.className = 'overlay';
   overlay.width = w;
@@ -177,6 +240,11 @@ function drawOverlay(w, h, staffs) {
       ctx.strokeRect(s.x0, top, s.x1 - s.x0, height);
       ctx.fillStyle = '#06c';
       ctx.fillText(`TAB ${++tabNo}`, s.x1 + 6, top + 14);
+      ctx.fillStyle = 'rgba(220, 0, 0, 0.6)';
+      for (const b of s.barlines) ctx.fillRect(b.x0 - 1, top, b.x1 - b.x0 + 3, height);
+      ctx.fillStyle = '#c00';
+      s.bars.forEach((b, i) => ctx.fillText(String(firstBar + i + 1), b.x0 + 6, top + height + 16));
+      firstBar += s.bars.length;
     } else {
       ctx.strokeStyle = 'rgba(0, 150, 0, 0.7)';
       ctx.setLineDash([6, 4]);
