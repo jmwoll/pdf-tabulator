@@ -22,9 +22,10 @@ giving credit.
 
 ## Pieces
 
-Simple guitar arrangements in open position, written down from the well-known
-melodies. "Melody + bass" pieces have two voices (melody stems up, bass stems
-down); the others are melody only.
+Simple guitar arrangements, mostly in open position, written down from the
+well-known melodies. "Melody + bass" pieces have two voices (melody stems up,
+bass stems down), "chord melody" harmonizes every melody note with a full
+chord; the others are melody only.
 
 | Piece | Composer / origin | Key, time | Voices | Also tests |
 |---|---|---|---|---|
@@ -43,12 +44,20 @@ down); the others are melody only.
 | `minuet_in_g` | Christian Petzold (1677–1733), 1725 | G major, 3/4 | melody + bass | |
 | `mountain_king` | Edvard Grieg (1843–1907), 1875 — opening | B minor, 4/4 | melody | many accidentals |
 | `ode_to_joy` | Ludwig van Beethoven (1770–1827), 1824 | D major, 4/4 | melody + bass | |
+| `ode_to_joy_ver2` | Ludwig van Beethoven (1770–1827), 1824 — **ver 2** | D major, 4/4 | melody + bass | bass on beats 1 and 3 with rests, walk-ups |
 | `row_your_boat` | Traditional (1852) | C major, 6/8 | melody | 6/8 |
 | `silent_night` | Franz Xaver Gruber (1787–1863), 1818 | C major, 6/8 | melody | 6/8 |
 | `twinkle_twinkle` | Traditional (France, 1761) | C major, 4/4 | melody | |
+| `twinkle_twinkle_jazz` | Traditional (France, 1761) — **jazz version** | C major, 4/4 | chord melody | 4–6-note chords, chord symbols, accidentals |
 | `we_wish_you` | Traditional (England) | G major, 3/4 | melody | pickup bar |
 | `when_the_saints` | Traditional spiritual | C major, 4/4 | melody | 3-beat pickup, ties |
 | `yankee_doodle` | Traditional (18th century) | G major, 2/4 | melody | 2/4, dotted 8th + 16th |
+
+The jazz version of Twinkle, Twinkle is a chord-melody arrangement: every
+melody note is the top note of its own chord (C6, Cmaj7, Dm7, G13, …), with
+chromatic diminished passing chords, a backdoor B♭7, a ii–V–i into A minor
+with E7♯9, altered dominants and A♭13 sliding down to G13. The chord shapes
+are noted in its source file.
 
 For each piece there are three files: `name.ly` (the LilyPond source, with the
 notes as they sound), `name.pdf` (the tab) and `name.mid` (the same notes as MIDI).
