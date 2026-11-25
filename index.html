@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pdf-tabulator</title>
+<style>
+  body { margin: 0; font-family: system-ui, sans-serif; background: #ddd; }
+  #drop { margin: 16px; padding: 32px; border: 2px dashed #888; border-radius: 8px; text-align: center; background: #fff; }
+  #drop.over { border-color: #06c; background: #eef5ff; }
+  #pages canvas { display: block; margin: 16px auto; max-width: 100%; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.3); }
+</style>
+</head>
+<body>
+<div id="drop">Drop a PDF here, or <input type="file" id="file" accept="application/pdf"></div>
+<div id="pages"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
