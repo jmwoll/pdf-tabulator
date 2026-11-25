@@ -90,6 +90,24 @@ async function loadPdf(file) {
 }
 
 let lastScore = null; // the analysis of the most recently loaded PDF
+let lastTake = null; // the raw input of the latest play-along session (diagnostics)
+
+// Diagnostics: download the latest play-along input as a WAV file (console: saveTake()).
+function saveTake(name = 'take.wav') {
+  if (!lastTake) return console.warn('no play-along take yet');
+  const n = lastTake.chunks.reduce((a, c) => a + c.length, 0);
+  const buf = new DataView(new ArrayBuffer(44 + n * 2));
+  const str = (o, t) => [...t].forEach((c, i) => buf.setUint8(o + i, c.charCodeAt(0)));
+  str(0, 'RIFF'); buf.setUint32(4, 36 + n * 2, true); str(8, 'WAVEfmt ');
+  buf.setUint32(16, 16, true); buf.setUint16(20, 1, true); buf.setUint16(22, 1, true);
+  buf.setUint32(24, lastTake.sampleRate, true); buf.setUint32(28, lastTake.sampleRate * 2, true);
+  buf.setUint16(32, 2, true); buf.setUint16(34, 16, true); str(36, 'data'); buf.setUint32(40, n * 2, true);
+  let o = 44;
+  for (const c of lastTake.chunks) for (const v of c) { buf.setInt16(o, Math.max(-1, Math.min(1, v)) * 32767, true); o += 2; }
+  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })), download: name });
+  a.click();
+  console.log(`saved ${(n / lastTake.sampleRate).toFixed(1)} s as ${name}`);
+}
 
 // Bars and fret numbers for every TAB staff; where a notation staff sits right
 // above it, also its note heads and the pitch cross-check. Tab-only rows keep
@@ -1518,10 +1536,30 @@ function createPlayer() {
       const follower = createFollower(playAlongEvents(score), { bpm: bpm() });
       session.follower = follower;
       let samples = 0, wall = performance.now();
+      // Diagnostics: keep the raw input (so a take can be replayed offline
+      // with followOffline) and log what the follower hears and matches.
+      const events = playAlongEvents(score);
+      session.chunks = [];
+      lastTake = { chunks: session.chunks, sampleRate: audio.sampleRate };
+      let nOnsets = 0, lastIdx = -1;
+      const name = (m) => 'C C#D D#E F F#G G#A A#B '.substr((m % 12) * 2, 2).trim() + (Math.floor(m / 12) - 1);
       tap.port.onmessage = (e) => {
+        session.chunks.push(e.data);
         samples += e.data.length;
         wall = performance.now();
-        for (const f of analyzer.push(e.data)) follower.onFrame(f);
+        for (const f of analyzer.push(e.data)) {
+          follower.onFrame(f);
+          const st = follower.state;
+          for (; nOnsets < st.onsets.length; nOnsets++) {
+            const o = st.onsets[nOnsets];
+            console.log(`[along] onset t=${o.t.toFixed(2)}s flux=${o.flux?.toFixed?.(0)}`);
+          }
+          if (st.idx !== lastIdx && st.idx >= 0) {
+            lastIdx = st.idx;
+            const ev = events[st.idx];
+            console.log(`[along] at event ${st.idx} (beat ${ev.beat}, ${ev.midis.map(name).join('/')}) since t=${st.anchorTime.toFixed(2)}s, shift ${st.shift}, ♩≈${Math.round(60 / st.spb)}`);
+          }
+        }
       };
       // Caret: where the follower thinks the player is, eased so it glides.
       let shown = 0, lastDraw = performance.now();
@@ -1714,19 +1752,26 @@ function createAnalyzer(sampleRate) {
 // Play-along, part 2: following the score
 //
 // The piece is a list of events (notes starting together), with beat
-// positions in playing order. For every detected onset the follower looks at
-// the next few events not yet passed and scores each:
-//   pitch  — how much of the event's notes just started sounding (new
-//            salience right after the onset; octave slips count half);
-//   timing — how close the onset is to when the current tempo expects that
-//            event (a broad bell curve, wider for longer gaps);
-//   skip   — a small penalty per event jumped over (missed notes).
-// The best candidate is taken if its score is good enough; otherwise the
-// onset is ignored (noise, a wrong extra note). Nothing is ever undone, and
-// a wrong pitch or a sloppy timing only lowers the score, so the follower
-// keeps going. Tempo is the slope of a line fitted through the last matched
-// (time, beat) pairs. Between onsets the position runs on at that tempo;
-// when nothing is heard any more it stops at the next expected note.
+// positions in playing order. The follower aligns the onsets heard so far
+// with the events, like a diff of two sequences, updated with every onset
+// (dynamic programming, one row per onset):
+//   match  — an onset is an event: scores how much of the event's notes
+//            just started sounding (octave slips count half), minus a
+//            constant, so only good pitch matches pay off;
+//   extra  — an onset that is no event (an embellishment, a double onset,
+//            a slip, noise): a small cost; free before the piece starts;
+//   missed — an event without an onset (a note left out): a bigger cost.
+// The player's position is the event the best alignment ends on. Because the
+// whole history counts, one wrong or extra note can't throw it off, and after
+// a stretch of confusion the music itself pulls it back. Timing plays no part
+// in the alignment (a player may slow down, rush, or wait), only in the
+// tempo: the slope through the last matched (time, beat) pairs of the best
+// alignment. Between onsets the caret runs on at that tempo; when nothing is
+// heard any more it stops at the next expected note.
+//
+// The guitar may sound lower or higher than written (E♭ tuning, D tuning, a
+// capo): the alignment runs for every shift, and the best one wins (0 by a
+// small margin).
 //
 // Returns { onFrame(frame), beatAt(time), state }.
 
@@ -1743,110 +1788,121 @@ function playAlongEvents(score) {
 
 function createFollower(events, { bpm = 100 } = {}) {
   const st = {
-    idx: -1, // last matched event
-    anchorTime: 0, anchorBeat: 0, // last matched (time, beat)
+    idx: -1, // the event the player is at
+    anchorTime: 0, anchorBeat: 0, // its (time, beat)
     spb: 60 / bpm, // seconds per beat
     started: false, done: false,
-    matches: [], // [{ t, beat, event, score }]
-    onsets: [], // times of all detected onsets (for testing)
+    matches: [], // the best alignment: [{ t, beat, event, score }]
+    onsets: [], // all detected onsets (for testing)
     lastSound: -Infinity,
+    shift: 0, // semitones the guitar sounds above the score
   };
   const hist = []; // recent frames
   const fluxHist = [];
   let lastOnset = -Infinity, frameNo = 0, silentRun = 3; // frames of silence so far (the start counts as silent)
   const pending = []; // onsets waiting for their pitch to settle
   const GATE = 0.004; // rms below this counts as silence
+  const MATCH = 0.45, EXTRA = 0.15, MISSED = 0.35;
+  const SHIFTS = [-3, -2, -1, 0, 1, 2, 3, 4, 5];
+  const SHIFT0_BONUS = 0.5;
 
-  const expectedTime = (beat) => st.anchorTime + (beat - st.anchorBeat) * st.spb;
-
-  function pitchMatch(newSal, sal, midis) {
+  // How well each pitch fits what was heard at an onset, 0..1: mostly new
+  // sound, a little credit for a note already ringing (a repeated note
+  // restruck may not stand out much), octave slips count half.
+  function pitchFit(newSal, sal) {
     let max = 1e-9, maxNew = 1e-9;
     for (let m = 28; m < 100; m++) {
       max = Math.max(max, sal[m]);
       maxNew = Math.max(maxNew, newSal[m]);
     }
+    const v = (k) => (k >= 0 && k < 128 ? Math.max(newSal[k] / maxNew, (0.35 * sal[k]) / max) : 0);
+    return Float32Array.from({ length: 128 }, (_, m) => Math.min(1, Math.max(v(m), 0.5 * v(m - 12), 0.5 * v(m + 12)) * 1.5));
+  }
+  const pitchMatch = (fit, midis, shift) => {
     let sum = 0;
-    for (const m of midis) {
-      // Mostly new sound; a little credit for a note already ringing (a
-      // repeated note restruck may not stand out much).
-      const v = (k) => (k >= 0 && k < 128 ? Math.max(newSal[k] / maxNew, (0.35 * sal[k]) / max) : 0);
-      sum += Math.min(1, Math.max(v(m), 0.5 * v(m - 12), 0.5 * v(m + 12)) * 1.5);
-    }
+    for (const m of midis) sum += fit[m + shift] || 0;
     return sum / midis.length;
+  };
+
+  // One alignment per shift. score[j]: the best alignment of the onsets so
+  // far that ends with event j - 1 matched or passed (j = 0: before the
+  // piece). last[j]: the latest match on it, as a linked list
+  // { t, beat, event, score, prev, n }.
+  const M = events.length;
+  const rows = SHIFTS.map((shift) => {
+    const score = new Float64Array(M + 1), last = new Array(M + 1).fill(null);
+    for (let j = 1; j <= M; j++) score[j] = -MISSED * j;
+    return { shift, score, last };
+  });
+
+  function step(row, o, fit) {
+    const { score, last, shift } = row;
+    const prevScore = Float64Array.from(score), prevLast = last.slice();
+    score[0] = prevScore[0]; // before the piece, onsets are free
+    for (let j = 1; j <= M; j++) {
+      const p = pitchMatch(fit, events[j - 1].midis, shift);
+      let best = prevScore[j] - EXTRA, from = prevLast[j];
+      const viaMatch = prevScore[j - 1] + p - MATCH;
+      if (viaMatch > best) {
+        best = viaMatch;
+        const prev = prevLast[j - 1];
+        from = { t: o.t, beat: events[j - 1].beat, event: j - 1, score: p, prev, n: (prev?.n || 0) + 1 };
+      }
+      const viaMiss = score[j - 1] - MISSED;
+      if (viaMiss > best) { best = viaMiss; from = last[j - 1]; }
+      score[j] = best;
+      last[j] = from;
+    }
   }
 
   // Tempo: the median of the slopes between pairs of the last matches (a
-  // wrong match or two barely moves it), allowed to change only ~15% per
-  // match and kept within half to double the starting tempo... and a bit.
+  // wrong match or two barely moves it), kept within a range around the
+  // starting tempo.
   const spb0 = st.spb;
-  function refitTempo() {
-    const pts = st.matches.slice(-10);
-    if (pts.length < 3) return;
+  function tempoOf(node) {
+    const pts = [];
+    for (let k = node; k && pts.length < 12; k = k.prev) pts.push(k);
+    if (pts.length < 4) return null;
     const slopes = [];
     for (let i = 0; i < pts.length; i++) {
       for (let j = i + 1; j < pts.length; j++) {
-        const db = pts[j].beat - pts[i].beat;
-        if (db >= 0.5) slopes.push((pts[j].t - pts[i].t) / db);
+        const db = pts[i].beat - pts[j].beat;
+        if (db >= 0.5) slopes.push((pts[i].t - pts[j].t) / db);
       }
     }
-    if (!slopes.length) return;
+    if (!slopes.length) return null;
     slopes.sort((a, b) => a - b);
-    const median = slopes[slopes.length >> 1];
-    const limited = Math.min(st.spb * 1.15, Math.max(st.spb / 1.15, median));
-    st.spb = Math.min(spb0 * 2.5, Math.max(spb0 / 2.5, limited));
+    return Math.min(spb0 * 2.5, Math.max(spb0 / 2.5, slopes[slopes.length >> 1]));
   }
 
   function decide(onset, newSal, sal) {
-    const t = onset.t;
-    if (!st.started) {
-      // The first clear onset starts the piece (whatever was played).
-      accept(t, 0, 1);
-      st.started = true;
-      return;
-    }
-    let best = null;
-    for (let j = st.idx + 1; j < Math.min(events.length, st.idx + 7); j++) {
-      const ev = events[j];
-      const gap = Math.max(0.25, ev.beat - st.anchorBeat);
-      const sigma = 0.3 * st.spb * Math.sqrt(gap) + 0.06;
-      const timing = Math.exp(-0.5 * ((t - expectedTime(ev.beat)) / sigma) ** 2);
-      const pitch = pitchMatch(newSal, sal, ev.midis);
-      // Jumping over events: free for ones that were clearly due already
-      // (missed notes), costly for ones not due yet (that would be running
-      // ahead of the player).
-      let early = 0;
-      for (let k = st.idx + 1; k < j; k++) if (t < expectedTime(events[k].beat) + 0.5 * st.spb) early++;
-      // Some pitch evidence is always needed (noise has none); jumping ahead
-      // needs clear evidence.
-      if (pitch < 0.25 || (early && pitch < 0.5)) continue;
-      const score = 0.55 * pitch + 0.45 * timing - 0.15 * early;
-      if (!best || score > best.score) best = { j, score };
-    }
-    // Or is it the current event again (a double onset: pick noise, a
-    // buzzing string, an echo)? Then the earlier onset was probably early:
-    // move the current event to this one instead of running ahead.
-    if (st.idx >= 0) {
-      const cur = events[st.idx];
-      const since = (t - st.anchorTime) / st.spb; // beats since the current event
-      const pitch = pitchMatch(newSal, sal, cur.midis);
-      const same = 0.55 * pitch + 0.45 * Math.exp(-0.5 * (since / 0.5) ** 2);
-      if (pitch >= 0.5 && since < 0.6 && (!best || same > best.score)) {
-        st.anchorTime = t;
-        st.matches[st.matches.length - 1].t = t;
-        refitTempo();
-        return;
+    if (onset.t < 0.25) return; // opening the microphone can pop
+    let bestRow = null, bestJ = 0, bestVal = -Infinity;
+    const fit = pitchFit(newSal, sal);
+    for (const row of rows) {
+      step(row, onset, fit);
+      const bonus = row.shift === 0 ? SHIFT0_BONUS : 0;
+      for (let j = 0; j <= M; j++) {
+        if (row.score[j] + bonus > bestVal) { bestVal = row.score[j] + bonus; bestRow = row; bestJ = j; }
       }
     }
-    if (best && best.score >= 0.35) accept(t, best.j, best.score);
-  }
-
-  function accept(t, j, score) {
-    st.idx = j;
-    st.anchorTime = t;
-    st.anchorBeat = events[j].beat;
-    st.matches.push({ t, beat: events[j].beat, event: j, score });
-    refitTempo();
-    if (j === events.length - 1) st.done = true;
+    const node = bestRow.last[bestJ];
+    st.shift = bestRow.shift;
+    // Started once the best alignment has matched a few events (one onset
+    // could be anything).
+    if (!node || node.n < 2) return;
+    st.started = true;
+    if (node.t === onset.t || node.event !== st.idx) {
+      st.idx = node.event;
+      st.anchorTime = node.t;
+      st.anchorBeat = node.beat;
+    }
+    const spb = tempoOf(node);
+    if (spb) st.spb = spb;
+    const chain = [];
+    for (let k = node; k; k = k.prev) chain.push({ t: k.t, beat: k.beat, event: k.event, score: k.score });
+    st.matches = chain.reverse();
+    if (st.idx === M - 1) st.done = true;
   }
 
   function onFrame(f) {
@@ -1902,6 +1958,7 @@ function createFollower(events, { bpm = 100 } = {}) {
         if (newSal[m] > top[2]) top = [...top, newSal[m]].sort((x, y) => y - x).slice(0, 3);
       }
       o.clarity = total > 0 ? (top[0] + top[1] + top[2]) / total : 0;
+      o.newSal = newSal; o.sal = after; // (kept for offline analysis)
       if (!st.done) decide(o, newSal, after);
     }
   }
@@ -1910,9 +1967,16 @@ function createFollower(events, { bpm = 100 } = {}) {
   function beatAt(t) {
     if (!st.started) return 0;
     let beat = st.anchorBeat + (t - st.anchorTime) / st.spb;
-    // Silence: wait at the next expected note rather than run on.
+    // Don't run far past the next note before it is heard: wait about there
+    // (the player is slower than the tempo, or pausing) rather than run
+    // ahead and have to jump back. A little way on is allowed, in case the
+    // note was missed; in silence, wait right at it.
     const next = events[st.idx + 1];
-    if (next && t - st.lastSound > 1) beat = Math.min(beat, next.beat);
+    if (next) {
+      const after = events[st.idx + 2];
+      const slack = after && t - st.lastSound < 0.5 ? 0.5 * (after.beat - next.beat) : 0;
+      beat = Math.min(beat, next.beat + slack);
+    }
     return Math.max(0, beat);
   }
 
