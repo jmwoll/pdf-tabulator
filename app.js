@@ -42,7 +42,7 @@ async function loadPdf(file) {
   // Hide the loader once a PDF is open; clicking the header brings it back.
   filenameEl.textContent = file.name;
   loader.open = false;
-  let barNo = 0; // bars counted so far, in page order (not playing order)
+  const pages = [];
   for (let n = 1; n <= pdf.numPages; n++) {
     const page = await pdf.getPage(n);
     const viewport = page.getViewport({ scale: RENDER_SCALE });
@@ -59,14 +59,46 @@ async function loadPdf(file) {
 
     const ink = binarize(ctx.getImageData(0, 0, canvas.width, canvas.height));
     const staffs = detectStaffs(ink);
-    for (const s of staffs) {
-      if (s.kind !== 'tab') continue;
-      Object.assign(s, detectBars(ink, s));
-      Object.assign(s, detectFrets(ink, s));
+    analyzeStaffs(ink, staffs);
+    pages.push({ pageEl, w: canvas.width, h: canvas.height, staffs });
+  }
+
+  // Timing runs over the whole piece: bars are numbered and ties are followed
+  // across rows and pages.
+  const tabs = pages.flatMap((p) => p.staffs.filter((s) => s.kind === 'tab'));
+  const timing = computeTiming(tabs);
+  lastScore = { pages, tabs, ...timing };
+  console.log('score:', lastScore);
+
+  let barNo = 0; // bars counted so far, in page order (not playing order)
+  for (const p of pages) {
+    p.pageEl.appendChild(drawOverlay(p.w, p.h, p.staffs, barNo));
+    for (const s of p.staffs) if (s.bars) barNo += s.bars.length;
+  }
+}
+
+let lastScore = null; // the analysis of the most recently loaded PDF
+
+// Bars and fret numbers for every TAB staff; where a notation staff sits right
+// above it, also its note heads and the pitch cross-check. Tab-only rows keep
+// the pitch from the tab alone (note.check stays undefined).
+function analyzeStaffs(ink, staffs) {
+  let notation = null; // the notation staff right above the current TAB, if any
+  for (const s of staffs) {
+    if (s.kind === 'notation') {
+      notation = s;
+      continue;
     }
-    console.log(`page ${n}:`, staffs);
-    pageEl.appendChild(drawOverlay(canvas.width, canvas.height, staffs, barNo));
-    for (const s of staffs) if (s.bars) barNo += s.bars.length;
+    Object.assign(s, detectBars(ink, s));
+    Object.assign(s, detectFrets(ink, s));
+    for (const n of s.notes) n.midi = OPEN_STRINGS[n.string - 1] + n.fret;
+    if (notation && s.lines[0] - notation.lines[4] < 12 * s.spacing) {
+      s.notation = notation;
+      Object.assign(notation, detectHeads(ink, notation, s.lines[0] - s.spacing));
+      checkPitches(s, notation.heads);
+      for (const h of notation.heads) readNoteShape(ink, notation, h);
+    }
+    notation = null;
   }
 }
 
@@ -315,7 +347,7 @@ function detectFrets({ w, dark }, staff) {
 
       // 3. Recognize.
       const best = matchDigit(sampleGrid(digitInk, box), wd / h, h);
-      if (best.score <= MAX_SCORE) digits.push({ ...box, digit: best.digit, score: best.score });
+      if (best.score <= MAX_SCORE) digits.push({ ...box, digit: best.digit, score: best.score, alts: best.alts });
       else rejected.push({ string: i + 1, box, reason: `no digit (best ${best.digit}, ${best.score.toFixed(2)})` });
     }
 
@@ -338,6 +370,7 @@ function detectFrets({ w, dark }, staff) {
           x: d.x0 + d.w / 2,
           fret: d.digit,
           score: d.score,
+          alts: d.alts,
           box: { x0: d.x0, y0: d.y0, x1: d.x0 + d.w, y1: d.y0 + d.h },
         });
       }
@@ -410,15 +443,512 @@ function getDigitTemplates(height) {
 
 // Best matching digit: mean grid difference, plus a penalty when the
 // width/height ratio differs (keeps "1" apart from the others).
+// Also returns `alts`: the best score of every digit, best first, so a later
+// step can switch to the runner-up when the notation disagrees.
 function matchDigit(grid, aspect, height) {
-  let best = { digit: -1, score: Infinity };
+  const perDigit = new Array(10).fill(Infinity);
   for (const t of getDigitTemplates(height)) {
     let sum = 0;
     for (let i = 0; i < grid.length; i++) sum += Math.abs(grid[i] - t.grid[i]);
     const score = sum / grid.length + 0.25 * Math.abs(Math.log(aspect / t.aspect));
-    if (score < best.score) best = { digit: t.digit, score };
+    perDigit[t.digit] = Math.min(perDigit[t.digit], score);
   }
-  return best;
+  const alts = perDigit.map((score, digit) => ({ digit, score })).sort((a, b) => a.score - b.score);
+  return { digit: alts[0].digit, score: alts[0].score, alts };
+}
+
+// ---------------------------------------------------------------------------
+// Note heads in the notation staff
+//
+// Note heads are the only solid blobs of about one staff space: after filling
+// small enclosed holes (hollow half / whole note heads, the space between
+// stacked beams) and shrinking all ink by ~0.2 spaces from every side, stems,
+// (No gap closing before that: it welds small fingering digits printed right
+// next to a head into one blob that is too wide to be a head.)
+// staff lines, ledger lines, ties and text vanish, while heads survive as
+// small cores. Beams survive too, but as long bars, and are dropped by size.
+// Returns { heads: [{ x, y, pos, hollow, x0, y0, x1, y1 }], dots: [{ x, y }] }
+// where pos is the staff position in half spaces above the bottom line
+// (0 = bottom line, 1 = first space, -2 = first ledger line below).
+
+function detectHeads({ w, dark }, staff, yMax) {
+  const sp = staff.spacing;
+  const X0 = staff.x0, X1 = staff.x1;
+  const Y0 = Math.max(0, Math.round(staff.lines[0] - 6 * sp));
+  const Y1 = Math.min(Math.round(yMax), Math.round(staff.lines[4] + 6 * sp));
+  const W = X1 - X0 + 1, H = Y1 - Y0 + 1;
+  const ink = (x, y) => dark[(y + Y0) * w + x + X0];
+
+  // Summed-area table, so "is this whole box inked?" is O(1).
+  const sat = (get) => {
+    const S = new Int32Array((W + 1) * (H + 1));
+    for (let y = 0; y < H; y++) {
+      let row = 0;
+      for (let x = 0; x < W; x++) {
+        row += get(x, y);
+        S[(y + 1) * (W + 1) + x + 1] = S[y * (W + 1) + x + 1] + row;
+      }
+    }
+    return S;
+  };
+  const boxSum = (S, x, y, r) => {
+    const xa = Math.max(0, x - r), ya = Math.max(0, y - r);
+    const xb = Math.min(W - 1, x + r), yb = Math.min(H - 1, y + r);
+    return S[(yb + 1) * (W + 1) + xb + 1] - S[ya * (W + 1) + xb + 1] - S[(yb + 1) * (W + 1) + xa] + S[ya * (W + 1) + xa];
+  };
+
+  // 1. Remove the staff lines (a line pixel stays only where ink continues
+  //    right above and below it, i.e. inside a note head), so that the spaces
+  //    between lines and stems are no longer enclosed. Then fill small,
+  //    compact enclosed paper areas: the slanted hole of a half note (about
+  //    1.2 x 0.8 spaces, area 0.5).
+  const lineRow = new Set();
+  for (const L of staff.lines) {
+    for (let y = Math.floor(L) - 2; y <= Math.ceil(L) + 2; y++) {
+      let c = 0;
+      for (let x = staff.x0; x <= staff.x1; x++) c += dark[y * w + x];
+      if (c >= 0.5 * W) lineRow.add(y - Y0);
+    }
+  }
+  const solid = new Uint8Array(W * H);
+  for (let y = 0; y < H; y++) {
+    let ya = y, yb = y;
+    while (lineRow.has(ya)) ya--;
+    while (lineRow.has(yb)) yb++;
+    for (let x = 0; x < W; x++) {
+      solid[y * W + x] = lineRow.has(y) ? (ya >= 0 && yb < H && ink(x, ya) && ink(x, yb) ? 1 : 0) : ink(x, y);
+    }
+  }
+  const maxHole = 0.75 * sp * sp;
+  const seen = new Uint8Array(W * H);
+  const stack = [];
+  for (let i = 0; i < W * H; i++) {
+    if (solid[i] || seen[i]) continue;
+    const area = [];
+    let border = false;
+    let ax0 = W, ay0 = H, ax1 = -1, ay1 = -1;
+    seen[i] = 1;
+    stack.push(i);
+    while (stack.length) {
+      const j = stack.pop();
+      area.push(j);
+      const x = j % W, y = (j / W) | 0;
+      ax0 = Math.min(ax0, x); ax1 = Math.max(ax1, x);
+      ay0 = Math.min(ay0, y); ay1 = Math.max(ay1, y);
+      if (x === 0 || y === 0 || x === W - 1 || y === H - 1) border = true;
+      for (const k of [j - 1, j + 1, j - W, j + W]) {
+        if (k < 0 || k >= W * H || solid[k] || seen[k]) continue;
+        if ((k === j - 1 && x === 0) || (k === j + 1 && x === W - 1)) continue;
+        seen[k] = 1;
+        stack.push(k);
+      }
+    }
+    const compact = ax1 - ax0 + 1 <= 1.3 * sp && ay1 - ay0 + 1 <= 0.9 * sp;
+    if (!border && compact && area.length < maxHole) for (const j of area) solid[j] = 1;
+  }
+
+  // Dots (augmentation dots, but also staccato dots; the caller decides by
+  // position): small, roundish, solid blobs.
+  const dots = [];
+  const dotSeen = new Uint8Array(W * H);
+  for (let i = 0; i < W * H; i++) {
+    if (!solid[i] || dotSeen[i]) continue;
+    let n = 0, x0 = W, y0 = H, x1 = -1, y1 = -1;
+    dotSeen[i] = 1;
+    stack.push(i);
+    while (stack.length) {
+      const j = stack.pop();
+      n++;
+      const x = j % W, y = (j / W) | 0;
+      x0 = Math.min(x0, x); x1 = Math.max(x1, x);
+      y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+      for (const k of [j - 1, j + 1, j - W, j + W]) {
+        if (k < 0 || k >= W * H || !solid[k] || dotSeen[k]) continue;
+        if ((k === j - 1 && x === 0) || (k === j + 1 && x === W - 1)) continue;
+        dotSeen[k] = 1;
+        stack.push(k);
+      }
+    }
+    const dw = (x1 - x0 + 1) / sp, dh = (y1 - y0 + 1) / sp;
+    if (dw >= 0.2 && dw <= 0.6 && dh >= 0.2 && dh <= 0.6 && n / ((x1 - x0 + 1) * (y1 - y0 + 1)) >= 0.6) {
+      dots.push({ x: (x0 + x1) / 2 + X0, y: (y0 + y1) / 2 + Y0 });
+    }
+  }
+
+  // 2. Shrink by r2: keep pixels whose whole (2 r2 + 1)^2 box is ink.
+  const r2 = Math.max(2, Math.round(0.22 * sp));
+  const S2 = sat((x, y) => solid[y * W + x]);
+  const full2 = (2 * r2 + 1) ** 2;
+  const core = new Uint8Array(W * H);
+  for (let y = r2; y < H - r2; y++) for (let x = r2; x < W - r2; x++) core[y * W + x] = boxSum(S2, x, y, r2) === full2 ? 1 : 0;
+
+  // 3. Core blobs of note-head size are heads.
+  const label = new Uint8Array(W * H);
+  const heads = [];
+  for (let i = 0; i < W * H; i++) {
+    if (!core[i] || label[i]) continue;
+    let x0 = W, y0 = H, x1 = -1, y1 = -1;
+    label[i] = 1;
+    stack.push(i);
+    while (stack.length) {
+      const j = stack.pop();
+      const x = j % W, y = (j / W) | 0;
+      x0 = Math.min(x0, x); x1 = Math.max(x1, x);
+      y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+      for (const k of [j - 1, j + 1, j - W, j + W]) {
+        if (k >= 0 && k < W * H && core[k] && !label[k]) {
+          label[k] = 1;
+          stack.push(k);
+        }
+      }
+    }
+    const hw = (x1 - x0 + 1 + 2 * r2) / sp, hh = (y1 - y0 + 1 + 2 * r2) / sp;
+    if (hw < 0.9 || hw > 2 || hh < 0.6 || hh > 3) continue;
+    // Chord heads a third apart touch and form one tall blob: split it into
+    // stacked heads one space apart (a head is ~0.95 spaces tall).
+    const HEAD = 0.95;
+    const k = 1 + Math.max(0, Math.round((hh - HEAD) / 1.0));
+    const top = y0 - r2, step = k > 1 ? ((hh - HEAD) * sp) / (k - 1) : 0;
+    const cx = (x0 + x1) / 2;
+    for (let j = 0; j < k; j++) {
+      const cy = k === 1 ? (y0 + y1) / 2 : top + (HEAD * sp) / 2 + j * step;
+      // Hollow heads: little original ink around the center.
+      let n = 0, inked = 0;
+      const rc = Math.max(1, Math.round(0.2 * sp));
+      for (let y = Math.round(cy) - rc; y <= Math.round(cy) + rc; y++) {
+        for (let x = Math.round(cx) - rc; x <= Math.round(cx) + rc; x++) {
+          n++;
+          inked += ink(x, y);
+        }
+      }
+      const half = k === 1 ? (y1 - y0) / 2 + r2 : (HEAD * sp) / 2;
+      heads.push({
+        x: cx + X0,
+        y: cy + Y0,
+        pos: Math.round((staff.lines[4] - (cy + Y0)) / (sp / 2)),
+        hollow: inked / n < 0.7,
+        x0: x0 - r2 + X0, y0: cy - half + Y0, x1: x1 + r2 + X0, y1: cy + half + Y0,
+      });
+    }
+  }
+  heads.sort((a, b) => a.x - b.x || a.y - b.y);
+  return { heads, dots };
+}
+
+// ---------------------------------------------------------------------------
+// Pitch cross-check: TAB fret vs. notation note head
+//
+// The tab gives a pitch directly (open string + fret, standard tuning). Guitar
+// music is written an octave above sounding pitch in a treble clef, so that
+// pitch must sit at a known staff position. Accidentals and the key signature
+// only move a note sideways in pitch, not up or down on the staff, so we check
+// the staff position for both spellings (sharp and flat) and ignore them.
+//   ok        a head at the fret's x sits where the tab pitch says
+//   corrected the read digit disagreed, but the runner-up digit agrees
+//   mismatch  heads at that x, none at the expected position
+//   no-head   no head found at that x (e.g. a rest in that voice, a tie)
+// Sets on every note: midi, check, head (the matched head, if any).
+
+const OPEN_STRINGS = [64, 59, 55, 50, 45, 40]; // string 1..6: E4 B3 G3 D3 A2 E2
+
+function staffPositions(writtenMidi) {
+  const octave = Math.floor(writtenMidi / 12) - 1;
+  const pc = writtenMidi % 12;
+  const SHARP = [0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6]; // C C# D D# E F F# G G# A A# B
+  const FLAT = [0, 1, 1, 2, 2, 3, 4, 4, 5, 5, 6, 6]; //  C Db D Eb E F Gb G Ab A Bb B
+  const E4 = 4 * 7 + 2; // the bottom line of the treble staff
+  return new Set([octave * 7 + SHARP[pc] - E4, octave * 7 + FLAT[pc] - E4]);
+}
+
+function checkPitches(tab, heads) {
+  // Heads a second apart sit on opposite sides of the stem, so allow up to
+  // one staff space sideways; take the closest fitting head.
+  const reach = 1.0 * tab.notation.spacing;
+  const claimed = new Set();
+  const nearOf = (n) => heads.filter((h) => Math.abs(h.x - n.x) <= reach).sort((a, b) => Math.abs(a.x - n.x) - Math.abs(b.x - n.x));
+  const at = (n, midi) => nearOf(n).find((h) => !claimed.has(h) && staffPositions(midi + 12).has(h.pos));
+
+  // Pass 1: notes whose read fret fits a head.
+  for (const n of tab.notes) {
+    n.midi = OPEN_STRINGS[n.string - 1] + n.fret;
+    n.head = at(n, n.midi);
+    if (n.head) {
+      n.check = 'ok';
+      claimed.add(n.head);
+    }
+  }
+  // Pass 2: for the rest, a runner-up digit that was nearly as good a match
+  // may fit a head that no other note explains.
+  for (const n of tab.notes) {
+    if (n.head) continue;
+    const alt = (n.alts || []).find(
+      (a) => a.digit !== n.fret && a.score <= MAX_SCORE && a.score - n.score <= 0.05 && at(n, OPEN_STRINGS[n.string - 1] + a.digit),
+    );
+    if (alt) {
+      n.readAs = n.fret;
+      n.fret = alt.digit;
+      n.midi = OPEN_STRINGS[n.string - 1] + n.fret;
+      n.head = at(n, n.midi);
+      n.check = 'corrected';
+      claimed.add(n.head);
+    } else {
+      n.check = nearOf(n).length ? 'mismatch' : 'no-head';
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Note values
+//
+// A head's value comes from its shape: hollow without stem = whole (4 beats),
+// hollow with stem = half (2), filled = quarter (1), halved for every beam or
+// flag at the stem tip; an augmentation dot right of the head adds half.
+// Sets on the head: stem ('up' | 'down' | null), stemX, beams, dotted, value.
+
+function readNoteShape({ w, dark }, staff, h) {
+  const sp = staff.spacing;
+  const D = (x, y) => dark[Math.round(y) * w + Math.round(x)];
+
+  // Stem: the longest vertical ink run leaving the head, up from its right
+  // edge or down from its left edge.
+  let up = { len: 0 }, down = { len: 0 };
+  for (let x = Math.round(h.x1 - 0.3 * sp); x <= Math.round(h.x1 + 0.1 * sp); x++) {
+    let n = 0;
+    while (D(x, h.y - 0.2 * sp - n)) n++;
+    if (n > up.len) up = { len: n, x };
+  }
+  for (let x = Math.round(h.x0 - 0.1 * sp); x <= Math.round(h.x0 + 0.3 * sp); x++) {
+    let n = 0;
+    while (D(x, h.y + 0.2 * sp + n)) n++;
+    if (n > down.len) down = { len: n, x };
+  }
+  h.stem = null;
+  h.beams = 0;
+  if (Math.max(up.len, down.len) >= 2 * sp) {
+    const s = up.len >= down.len ? up : down;
+    h.stem = s === up ? 'up' : 'down';
+    h.stemX = s.x;
+    const tip = s === up ? h.y - 0.2 * sp - s.len : h.y + 0.2 * sp + s.len;
+    // Beams and flags: ink runs right beside the stem, counted from the tip
+    // back toward the head. A beam is ~0.5 spaces thick with ~0.25 between
+    // beams, so 1.4 spaces hold three; looking further reaches other heads
+    // and fingering digits. Staff lines and ties are too thin to count. (A
+    // slur touching the outer beam just makes that run thicker.)
+    const toward = s === up ? 1 : -1;
+    const reach = 1.4 * sp;
+    let run = 0;
+    for (let d = -0.1 * sp; d <= reach; d++) {
+      const y = tip + toward * d;
+      const inked = [-0.45, -0.35, 0.35, 0.45].some((dx) => D(s.x + dx * sp, y));
+      if (inked) run++;
+      if (!inked || d + 1 > reach) {
+        if (run >= 0.25 * sp) h.beams++;
+        run = 0;
+      }
+    }
+  }
+
+  // Augmentation dot: right after the head, at most a space above or below
+  // (a head on a line has its dot in the space above).
+  h.dotted = (staff.dots || []).some(
+    (d) => d.x > h.x1 + 0.05 * sp && d.x < h.x1 + 1.3 * sp && Math.abs(d.y - h.y) <= 0.75 * sp,
+  );
+  const base = h.hollow ? (h.stem ? 2 : 4) : 1 / 2 ** h.beams;
+  h.value = base * (h.dotted ? 1.5 : 1);
+}
+
+// ---------------------------------------------------------------------------
+// Timing
+//
+// Per bar, note heads are grouped into events (heads sharing one stem sound
+// together) and the events into voices. Two ways to split are tried: by stem
+// direction (two voices: in guitar music the melody has stems up, the bass
+// stems down) and as one single voice. A voice whose values add up to a full
+// bar is "complete": its onsets are just the running sum. Voices that don't
+// add up have rests we don't read; their events are placed in time by
+// lining up their x position with the onsets of a complete voice, so rests
+// are left as the gaps. With no complete voice, x positions are spread
+// evenly over the bar.
+//
+// Ties: a head with no fret number in the tab, at the same staff position as
+// a note that ends exactly where it starts, lengthens that note.
+// Tab-only rows (no notation): onsets from x position, each note lasting
+// until the next one.
+//
+// Sets on every tab note: onset, duration (in beats from the first bar, in
+// page order). Sets on every tab staff: barInfo [{ start, length, status }],
+// status 'complete' | 'aligned' | 'estimated' | 'tab-only'.
+// Returns { beatsPerBar, totalBeats }.
+
+function computeTiming(tabs) {
+  // Pass 1: events and voice splits for every bar with notation.
+  const bars = [];
+  for (const tab of tabs) {
+    tab.barInfo = tab.bars.map((bar) => {
+      const info = { bar, tab, splits: tab.notation ? barSplits(tab, bar) : null };
+      bars.push(info);
+      return info;
+    });
+  }
+
+  // Bar length: the most common largest voice sum.
+  const tally = new Map();
+  for (const b of bars) {
+    if (!b.splits) continue;
+    const top = Math.max(...b.splits.flatMap((s) => s.map((v) => v.sum)));
+    tally.set(top, (tally.get(top) || 0) + 1);
+  }
+  const beatsPerBar = tally.size ? [...tally].sort((a, b) => b[1] - a[1])[0][0] : 4;
+
+  // Pass 2: onsets.
+  let start = 0;
+  const events = [];
+  for (const b of bars) {
+    b.start = start;
+    b.length = beatsPerBar;
+    start += beatsPerBar;
+    if (b.splits) placeNotationBar(b, beatsPerBar, events);
+    else placeTabOnlyBar(b, beatsPerBar);
+  }
+
+  // Pass 3: ties.
+  events.sort((a, b) => a.abs - b.abs);
+  for (const e of events) {
+    const tied = e.heads.filter((h) => !e.notesOf.get(h)?.length);
+    for (const h of tied) {
+      const prev = events.find(
+        (p) => p !== e && Math.abs(p.abs + p.value - e.abs) < 1e-6 && p.heads.some((ph) => ph.pos === h.pos && p.notesOf.get(ph)?.length),
+      );
+      if (!prev) continue;
+      const notes = prev.notesOf.get(prev.heads.find((ph) => ph.pos === h.pos && prev.notesOf.get(ph)?.length));
+      for (const n of notes) n.duration += e.value;
+      e.notesOf.set(h, notes); // a tie of a tie keeps extending the same notes
+    }
+  }
+
+  for (const b of bars) {
+    delete b.splits;
+    delete b.tab;
+  }
+  return { beatsPerBar, totalBeats: start };
+}
+
+// The two ways to split a bar's heads into voices; each voice is a list of
+// events { x, heads, value } sorted by x, plus its sum.
+function barSplits(tab, bar) {
+  const sp = tab.notation.spacing;
+  const matched = new Set(tab.notes.map((n) => n.head).filter(Boolean));
+  // Heads without a fret number count only if they look like real notes (a
+  // stem, inside the staff range): they are tied continuations. Text and
+  // symbols above the staff can look like hollow heads.
+  const heads = tab.notation.heads.filter(
+    (h) => h.x > bar.x0 && h.x < bar.x1 && (matched.has(h) || (h.stem && h.pos >= -12 && h.pos <= 14)),
+  );
+  const group = (hs, key, tol) => {
+    const out = [];
+    for (const h of [...hs].sort((a, b) => key(a) - key(b))) {
+      const last = out[out.length - 1];
+      if (last && Math.abs(key(h) - last.key) <= tol) last.heads.push(h);
+      else out.push({ key: key(h), heads: [h] });
+    }
+    return out.map((e) => ({
+      x: e.heads.reduce((a, h) => a + h.x, 0) / e.heads.length,
+      heads: e.heads,
+      value: Math.min(...e.heads.map((h) => h.value)),
+    }));
+  };
+  const voice = (events) => Object.assign(events.sort((a, b) => a.x - b.x), { sum: events.reduce((a, e) => a + e.value, 0) });
+
+  const single = [voice(group(heads, (h) => h.x, 0.5 * sp))];
+  const ups = heads.filter((h) => h.stem === 'up'), downs = heads.filter((h) => h.stem === 'down');
+  if (!ups.length || !downs.length) return [single];
+  const up = group(ups, (h) => h.stemX, 0.4 * sp);
+  const down = group(downs, (h) => h.stemX, 0.4 * sp);
+  // Stemless heads (whole notes) join the voice that is shorter so far.
+  const sum = (es) => es.reduce((a, e) => a + e.value, 0);
+  for (const e of group(heads.filter((h) => !h.stem), (h) => h.x, 0.5 * sp)) (sum(up) <= sum(down) ? up : down).push(e);
+  return [[voice(up), voice(down)], single];
+}
+
+function placeNotationBar(b, L, events) {
+  const sp = b.tab.notation.spacing;
+  const full = (v) => Math.abs(v.sum - L) < 1e-6;
+  // Prefer the split with more complete voices and no overfull one.
+  const score = (s) => s.filter(full).length - 2 * s.filter((v) => v.sum > L + 1e-6).length;
+  const voices = [...b.splits].sort((a, c) => score(c) - score(a))[0];
+
+  // Time map from complete voices: x -> onset.
+  const map = [];
+  for (const v of voices.filter(full)) {
+    let t = 0;
+    for (const e of v) {
+      e.onset = t;
+      map.push([e.x, t]);
+      t += e.value;
+    }
+  }
+  map.push([b.bar.x1, L]);
+  map.sort((a, c) => a[0] - c[0]);
+  const firstX = Math.min(...voices.flat().map((e) => e.x));
+  if (map.length === 1) map.unshift([firstX, 0]); // nothing complete: spread x over the bar
+  const timeAt = (x) => {
+    const near = map.find(([mx]) => Math.abs(mx - x) <= 0.5 * sp);
+    if (near) return near[1];
+    let i = map.findIndex(([mx]) => mx > x);
+    if (i <= 0) return i === 0 ? 0 : L;
+    const [x0, t0] = map[i - 1], [x1, t1] = map[i];
+    return Math.round(((t0 + ((x - x0) / (x1 - x0)) * (t1 - t0)) * 4)) / 4; // snap to 16ths
+  };
+  for (const v of voices.filter((v) => !full(v))) {
+    let prev = -Infinity;
+    for (const e of v) {
+      e.onset = Math.max(timeAt(e.x), prev);
+      prev = e.onset + e.value;
+    }
+  }
+
+  const complete = voices.filter(full).length;
+  b.status = complete === voices.length ? 'complete' : complete ? 'aligned' : 'estimated';
+
+  // Hand onsets and durations to the tab notes.
+  const notesOfHead = new Map();
+  for (const n of b.tab.notes) if (n.head) notesOfHead.set(n.head, [...(notesOfHead.get(n.head) || []), n]);
+  for (const e of voices.flat()) {
+    e.abs = b.start + e.onset;
+    e.notesOf = new Map();
+    for (const h of e.heads) {
+      const notes = notesOfHead.get(h) || [];
+      e.notesOf.set(h, notes);
+      for (const n of notes) {
+        n.onset = e.abs;
+        n.duration = e.value;
+      }
+    }
+    events.push(e);
+  }
+  // Fret numbers without a head in this bar (should be rare): by x position.
+  const loose = b.tab.notes.filter((n) => n.x > b.bar.x0 && n.x < b.bar.x1 && n.onset === undefined);
+  if (loose.length) placeByX(loose, b, L, timeAt);
+}
+
+function placeTabOnlyBar(b, L) {
+  b.status = 'tab-only';
+  const notes = b.tab.notes.filter((n) => n.x > b.bar.x0 && n.x < b.bar.x1);
+  if (!notes.length) return;
+  const firstX = Math.min(...notes.map((n) => n.x));
+  const timeAt = (x) => Math.round(((x - firstX) / (b.bar.x1 - firstX)) * L * 4) / 4;
+  placeByX(notes, b, L, timeAt);
+}
+
+// Onsets from x; each note lasts until the next onset (or the bar end).
+function placeByX(notes, b, L, timeAt) {
+  const onsets = [...new Set(notes.map((n) => timeAt(n.x)))].sort((a, c) => a - c);
+  for (const n of notes) {
+    const t = timeAt(n.x);
+    const next = onsets.find((o) => o > t) ?? L;
+    n.onset = b.start + t;
+    n.duration = next - t;
+  }
 }
 
 // Debug overlay: a box around every detected staff; for TAB staffs also the
@@ -444,15 +974,20 @@ function drawOverlay(w, h, staffs, firstBar) {
       ctx.fillText(`TAB ${++tabNo}`, s.x1 + 6, top + 14);
       ctx.fillStyle = 'rgba(220, 0, 0, 0.6)';
       for (const b of s.barlines) ctx.fillRect(b.x0 - 1, top, b.x1 - b.x0 + 3, height);
-      ctx.fillStyle = '#c00';
-      s.bars.forEach((b, i) => ctx.fillText(String(firstBar + i + 1), b.x0 + 6, top + height + 16));
+      // Bar numbers, colored by how well the bar's timing adds up.
+      const BAR_COLORS = { complete: '#080', aligned: '#06c', estimated: '#e07000', 'tab-only': '#a0a' };
+      s.bars.forEach((b, i) => {
+        ctx.fillStyle = BAR_COLORS[s.barInfo?.[i]?.status] || '#c00';
+        ctx.fillText(String(firstBar + i + 1), b.x0 + 6, top + height + 16);
+      });
       firstBar += s.bars.length;
       // Recognized fret numbers: a box on the digits, the value just right of it.
       ctx.save();
       ctx.font = 'bold 11px system-ui, sans-serif';
       ctx.lineWidth = 1;
+      const CHECK_COLORS = { ok: '#080', corrected: '#06c', mismatch: '#d00', 'no-head': '#e07000' };
       for (const n of s.notes) {
-        ctx.strokeStyle = ctx.fillStyle = n.score > MAX_SCORE * 0.7 ? '#e07000' : '#a0a';
+        ctx.strokeStyle = ctx.fillStyle = CHECK_COLORS[n.check] || '#a0a';
         ctx.strokeRect(n.box.x0 - 0.5, n.box.y0 - 0.5, n.box.x1 - n.box.x0 + 1, n.box.y1 - n.box.y0 + 1);
         ctx.fillText(String(n.fret), n.box.x1 + 2, n.box.y0 + 4);
       }
@@ -466,6 +1001,15 @@ function drawOverlay(w, h, staffs, firstBar) {
       ctx.setLineDash([6, 4]);
       ctx.strokeRect(s.x0, top, s.x1 - s.x0, height);
       ctx.setLineDash([]);
+      // Note heads: filled ones solid outline, hollow ones dashed.
+      ctx.save();
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = '#c0c';
+      for (const h of s.heads || []) {
+        ctx.setLineDash(h.hollow ? [3, 2] : []);
+        ctx.strokeRect(h.x0, h.y0, h.x1 - h.x0, h.y1 - h.y0);
+      }
+      ctx.restore();
     }
   }
   return overlay;
