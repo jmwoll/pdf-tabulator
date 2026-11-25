@@ -30,6 +30,7 @@ window.addEventListener('drop', (e) => {
 });
 
 async function loadPdf(file) {
+  player?.stop();
   pagesEl.textContent = '';
   let pdf;
   try {
@@ -60,6 +61,7 @@ async function loadPdf(file) {
     const ink = binarize(ctx.getImageData(0, 0, canvas.width, canvas.height));
     const staffs = detectStaffs(ink);
     analyzeStaffs(ink, staffs);
+    for (const s of staffs) s.page = pages.length;
     pages.push({ pageEl, w: canvas.width, h: canvas.height, staffs });
   }
 
@@ -84,6 +86,7 @@ async function loadPdf(file) {
     link.download = file.name.replace(/\.pdf$/i, '') + '.mid';
     link.hidden = false;
   }
+  player?.load(lastScore);
 }
 
 let lastScore = null; // the analysis of the most recently loaded PDF
@@ -1037,14 +1040,25 @@ function computeTiming(tabs) {
       i = from;
     } else i++;
   }
+  // performance: every played note, with the tab note it comes from.
+  // timeline: every played bar, with its tab staff and the (beat, x) points
+  // the playback caret moves along.
   const performance = [];
+  const timeline = [];
   let t = 0;
   for (const i of order) {
     const b = bars[i];
-    for (const n of b.tab.notes) {
-      if (n.x <= b.bar.x0 || n.x >= b.bar.x1 || n.onset === undefined) continue;
-      performance.push({ midi: n.midi, onset: t + n.onset - b.start, duration: n.duration });
+    const notes = b.tab.notes.filter((n) => n.x > b.bar.x0 && n.x < b.bar.x1 && n.onset !== undefined);
+    for (const n of notes) performance.push({ midi: n.midi, onset: t + n.onset - b.start, duration: n.duration, note: n, tab: b.tab });
+    const points = [[0, b.bar.x0]];
+    for (const n of [...notes].sort((a, c) => a.onset - c.onset)) {
+      const last = points[points.length - 1];
+      const local = n.onset - b.start;
+      if (local === last[0]) last[1] = local === 0 ? n.x : (last[1] + n.x) / 2;
+      else if (local > last[0] && n.x > last[1]) points.push([local, n.x]);
     }
+    points.push([b.length, b.bar.x1]);
+    timeline.push({ start: t, length: b.length, bar: b.bar, tab: b.tab, points });
     t += b.length;
   }
   performance.sort((a, c) => a.onset - c.onset || a.midi - c.midi);
@@ -1053,7 +1067,7 @@ function computeTiming(tabs) {
     delete b.splits;
     delete b.tab;
   }
-  return { beatsPerBar, totalBeats: start, playOrder: order, performance };
+  return { beatsPerBar, totalBeats: start, playOrder: order, performance, timeline, playedBeats: t };
 }
 
 // The two ways to split a bar's heads into voices; each voice is a list of
@@ -1224,6 +1238,256 @@ function writeMidi(score, { bpm = 100, program = 25 } = {}) {
   function ascii(s) {
     return [...s].map((c) => c.charCodeAt(0));
   }
+}
+
+// ---------------------------------------------------------------------------
+// Playback: play the PDF like a tab
+//
+// The played notes (score.performance, repeats played out) are scheduled on
+// the Web Audio clock a little ahead of time. Each frame, the current beat
+// is turned into a position on the page: the bar being played (score.timeline)
+// and an x between the onsets of its notes. A caret marks that position, the
+// sounding fret numbers and note heads light up, and when playback moves to
+// a new row the page scrolls so that row sits near the top of the window,
+// with the rows that follow below it. Clicking a bar starts from there.
+
+const player = createPlayer();
+
+function createPlayer() {
+  const ui = {
+    controls: document.getElementById('controls'),
+    play: document.getElementById('play'),
+    tempo: document.getElementById('tempo'),
+    analysis: document.getElementById('analysis'),
+  };
+  if (!ui.controls) return null; // e.g. validate.html: analysis only
+
+  const LOOKAHEAD = 0.15; // seconds of notes scheduled ahead
+  let score = null;
+  let audio = null, out = null;
+  const buffers = new Map(); // midi -> plucked-string sample
+  let playing = false, startBeat = 0, startTime = 0, next = 0, pos = 0;
+  let sources = new Set(), timer = 0, frame = 0;
+  let seg = 0, row = null;
+  const caret = document.createElement('div');
+  caret.className = 'play-caret';
+  const lit = new Map(); // performance entry -> highlight elements
+
+  const bpm = () => Math.min(300, Math.max(20, Number(ui.tempo.value) || 100));
+  const beatNow = () => (playing ? startBeat + ((audio.currentTime - startTime) * bpm()) / 60 : pos);
+  const timeOf = (beat) => startTime + ((beat - startBeat) * 60) / bpm();
+
+  function load(s) {
+    stop();
+    score = s;
+    ui.controls.hidden = !s.performance.length;
+  }
+
+  function start(fromBeat) {
+    if (!audio) {
+      audio = new AudioContext();
+      const comp = audio.createDynamicsCompressor();
+      out = audio.createGain();
+      out.gain.value = 0.8;
+      out.connect(comp).connect(audio.destination);
+    }
+    audio.resume();
+    playing = true;
+    startBeat = fromBeat;
+    startTime = audio.currentTime + 0.05;
+    next = score.performance.findIndex((n) => n.onset >= fromBeat - 1e-6);
+    if (next < 0) next = score.performance.length;
+    schedule();
+    timer = setInterval(schedule, 25);
+    const tick = () => {
+      draw(beatNow());
+      frame = requestAnimationFrame(tick);
+    };
+    tick();
+    ui.play.textContent = '❚❚ Pause';
+  }
+
+  function halt() {
+    playing = false;
+    clearInterval(timer);
+    cancelAnimationFrame(frame);
+    for (const s of sources) s.stop();
+    sources.clear();
+    ui.play.textContent = '▶ Play';
+  }
+
+  function pause() {
+    pos = beatNow();
+    halt();
+  }
+
+  function stop() {
+    halt();
+    pos = 0;
+    seg = 0;
+    row = null;
+    caret.remove();
+    for (const els of lit.values()) els.forEach((e) => e.remove());
+    lit.clear();
+  }
+
+  function seek(beat) {
+    if (playing) {
+      halt();
+      start(beat);
+    } else {
+      pos = beat;
+      draw(beat);
+    }
+  }
+
+  function schedule() {
+    const perf = score.performance;
+    while (next < perf.length && timeOf(perf[next].onset) < audio.currentTime + LOOKAHEAD) {
+      const n = perf[next++];
+      pluck(n.midi, Math.max(timeOf(n.onset), audio.currentTime), (n.duration * 60) / bpm());
+    }
+    if (beatNow() > score.playedBeats + 0.5) stop(); // the end
+  }
+
+  // A plucked string (Karplus-Strong): a burst of noise fed through a delay
+  // line one period long, averaged and damped on every pass.
+  function sample(midi) {
+    if (buffers.has(midi)) return buffers.get(midi);
+    const sr = audio.sampleRate;
+    const period = Math.max(2, Math.round(sr / (440 * 2 ** ((midi - 69) / 12))));
+    const buf = audio.createBuffer(1, Math.floor(sr * 3), sr);
+    const y = buf.getChannelData(0);
+    for (let i = 0; i < period; i++) y[i] = Math.random() * 2 - 1;
+    for (let i = 1; i < period; i++) y[i] = 0.5 * (y[i] + y[i - 1]); // a softer attack
+    for (let i = period; i < y.length; i++) y[i] = 0.996 * 0.5 * (y[i - period] + y[i - period + 1]);
+    buffers.set(midi, buf);
+    return buf;
+  }
+
+  function pluck(midi, when, seconds) {
+    const src = audio.createBufferSource();
+    src.buffer = sample(midi);
+    const gain = audio.createGain();
+    const end = when + Math.max(seconds, 0.12);
+    gain.gain.setValueAtTime(0.3, when);
+    gain.gain.setValueAtTime(0.3, end);
+    gain.gain.linearRampToValueAtTime(0, end + 0.08);
+    src.connect(gain).connect(out);
+    src.start(when);
+    src.stop(end + 0.1);
+    sources.add(src);
+    src.onended = () => sources.delete(src);
+  }
+
+  // Page position of the caret and highlights, in page pixels -> CSS percent.
+  const place = (el, page, x0, y0, x1, y1) => {
+    el.style.left = `${(x0 / page.w) * 100}%`;
+    el.style.top = `${(y0 / page.h) * 100}%`;
+    el.style.width = x1 === undefined ? '' : `${((x1 - x0) / page.w) * 100}%`;
+    el.style.height = `${((y1 - y0) / page.h) * 100}%`;
+    if (el.parentNode !== page.pageEl) page.pageEl.appendChild(el);
+  };
+  const rowTop = (tab) => (tab.notation ? tab.notation.lines[0] - 2 * tab.notation.spacing : tab.lines[0] - tab.spacing);
+  const rowBottom = (tab) => tab.lines[tab.lines.length - 1] + tab.spacing;
+
+  function draw(beat) {
+    const tl = score.timeline;
+    while (seg > 0 && tl[seg].start > beat) seg--;
+    while (seg < tl.length - 1 && tl[seg].start + tl[seg].length <= beat) seg++;
+    const e = tl[seg];
+    if (!e) return;
+
+    // Caret: between the onsets of the bar's notes.
+    const local = Math.min(Math.max(beat - e.start, 0), e.length);
+    const p = e.points;
+    let k = 1;
+    while (k < p.length - 1 && p[k][0] <= local) k++;
+    const [t0, xa] = p[k - 1], [t1, xb] = p[k];
+    const x = xa + ((local - t0) / Math.max(t1 - t0, 1e-6)) * (xb - xa);
+    const page = score.pages[e.tab.page];
+    place(caret, page, x, rowTop(e.tab), undefined, rowBottom(e.tab));
+
+    // Highlights: the notes sounding now (at least a short flash each).
+    const perf = score.performance;
+    const now = new Set();
+    let i = perf.length;
+    let lo = 0, hi = perf.length; // first entry with onset > beat
+    while (lo < hi) {
+      const m = (lo + hi) >> 1;
+      if (perf[m].onset > beat) hi = m;
+      else lo = m + 1;
+    }
+    for (i = lo - 1; i >= 0 && perf[i].onset > beat - 16; i--) {
+      if (beat < perf[i].onset + Math.max(perf[i].duration, 0.25)) now.add(perf[i]);
+    }
+    for (const [n, els] of lit) {
+      if (!now.has(n)) {
+        els.forEach((el) => el.remove());
+        lit.delete(n);
+      }
+    }
+    for (const n of now) {
+      if (lit.has(n)) continue;
+      const pg = score.pages[n.tab.page];
+      const els = [];
+      const pad = 0.25 * n.tab.spacing;
+      const fret = document.createElement('div');
+      fret.className = 'play-note';
+      place(fret, pg, n.note.box.x0 - pad, n.note.box.y0 - pad, n.note.box.x1 + pad, n.note.box.y1 + pad);
+      els.push(fret);
+      if (n.note.head) {
+        const head = document.createElement('div');
+        head.className = 'play-note';
+        const h = n.note.head;
+        place(head, pg, h.x0 - pad, h.y0 - pad, h.x1 + pad, h.y1 + pad);
+        els.push(head);
+      }
+      lit.set(n, els);
+    }
+
+    // Follow along: a new row scrolls to just below the (sticky) header.
+    if (e.tab !== row) {
+      row = e.tab;
+      const r = page.pageEl.getBoundingClientRect();
+      const y = window.scrollY + r.top + (rowTop(e.tab) / page.h) * r.height;
+      const header = document.querySelector('header')?.offsetHeight || 0;
+      window.scrollTo({ top: Math.max(0, y - header - 16), behavior: playing ? 'smooth' : 'auto' });
+    }
+  }
+
+  // Controls.
+  ui.play.addEventListener('click', () => (playing ? pause() : start(pos)));
+  ui.tempo.addEventListener('change', () => playing && seek(beatNow()));
+  ui.analysis.addEventListener('change', () => pagesEl.classList.toggle('show-analysis', ui.analysis.checked));
+  window.addEventListener('keydown', (e) => {
+    if (e.code !== 'Space' || !score || e.target.closest('input, button, textarea')) return;
+    e.preventDefault();
+    playing ? pause() : start(pos);
+  });
+  // Click a bar to play from there (from the clicked spot within the bar).
+  pagesEl.addEventListener('click', (e) => {
+    const pageEl = e.target.closest('.page');
+    if (!score || !pageEl) return;
+    const pageNo = score.pages.findIndex((p) => p.pageEl === pageEl);
+    const page = score.pages[pageNo];
+    const r = pageEl.getBoundingClientRect();
+    const x = ((e.clientX - r.left) / r.width) * page.w, y = ((e.clientY - r.top) / r.height) * page.h;
+    const tab = score.tabs.find((t) => t.page === pageNo && y >= rowTop(t) && y <= rowBottom(t));
+    const entry = tab && score.timeline.find((t) => t.tab === tab && x >= t.bar.x0 && x <= t.bar.x1);
+    if (!entry) return;
+    const p = entry.points;
+    let k = 1;
+    while (k < p.length - 1 && p[k][1] <= x) k++;
+    const local = p[k - 1][0] + ((x - p[k - 1][1]) / Math.max(p[k][1] - p[k - 1][1], 1e-6)) * (p[k][0] - p[k - 1][0]);
+    // Start on the note at or just before the click.
+    const onsets = p.map((q) => q[0]).filter((t) => t <= local + 1e-6);
+    seg = score.timeline.indexOf(entry);
+    row = entry.tab; // the clicked row is in view already; don't jump
+    seek(entry.start + (onsets.length ? onsets[onsets.length - 1] : 0));
+  });
+
+  return { load, stop };
 }
 
 // Debug overlay: a box around every detected staff; for TAB staffs also the
