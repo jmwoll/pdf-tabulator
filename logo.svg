@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 48" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <!-- plain PDF page with text lines -->
+  <path d="M4 4H24L32 12V44H4Z" fill="#fff" stroke="#333" stroke-width="2"/>
+  <path d="M24 4V12H32" stroke="#333" stroke-width="2"/>
+  <path d="M9 19H27M9 25H27M9 31H27M9 37H21" stroke="#aaa" stroke-width="2"/>
+  <!-- arrow -->
+  <path d="M39 24H55M50 19L55 24L50 29" stroke="#06c" stroke-width="3"/>
+  <!-- musical page -->
+  <path d="M62 4H82L90 12V44H62Z" fill="#fff" stroke="#333" stroke-width="2"/>
+  <path d="M82 4V12H90" stroke="#333" stroke-width="2"/>
+  <g fill="#06c" stroke="none">
+    <ellipse cx="69.5" cy="36" rx="4" ry="3" transform="rotate(-20 69.5 36)"/>
+    <ellipse cx="81.5" cy="33" rx="4" ry="3" transform="rotate(-20 81.5 33)"/>
+    <path d="M72 35V17H74V35ZM84 32V14H86V32Z"/>
+    <path d="M72 17L86 14V19L72 22Z"/>
+  </g>
+</svg>

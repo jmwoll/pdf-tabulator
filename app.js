@@ -7,6 +7,8 @@ const RENDER_SCALE = 2; // 2 x 72 dpi = 144 dpi bitmaps
 const drop = document.getElementById('drop');
 const fileInput = document.getElementById('file');
 const pagesEl = document.getElementById('pages');
+const loader = document.getElementById('loader');
+const filenameEl = document.getElementById('filename');
 
 fileInput.addEventListener('change', () => {
   if (fileInput.files[0]) loadPdf(fileInput.files[0]);
@@ -37,6 +39,9 @@ async function loadPdf(file) {
     pagesEl.textContent = `Could not open ${file.name}: ${err.message}`;
     return;
   }
+  // Hide the loader once a PDF is open; clicking the header brings it back.
+  filenameEl.textContent = file.name;
+  loader.open = false;
   for (let n = 1; n <= pdf.numPages; n++) {
     const page = await pdf.getPage(n);
     const viewport = page.getViewport({ scale: RENDER_SCALE });

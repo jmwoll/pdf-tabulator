@@ -4,15 +4,35 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>pdf-tabulator</title>
+<link rel="icon" href="logo.svg">
 <style>
   body { margin: 0; font-family: system-ui, sans-serif; background: #ddd; }
-  #drop { margin: 16px; padding: 32px; border: 2px dashed #888; border-radius: 8px; text-align: center; background: #fff; }
+  header { background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.2); }
+  summary { display: flex; align-items: center; gap: 12px; padding: 8px 16px; cursor: pointer; list-style: none; }
+  summary::-webkit-details-marker { display: none; }
+  summary::after { content: "▾"; margin-left: auto; color: #888; transition: transform .2s; }
+  details:not([open]) summary::after { transform: rotate(-90deg); }
+  summary img { height: 40px; }
+  h1 { margin: 0; font-size: 1.25rem; }
+  .tagline { color: #666; }
+  #filename { color: #06c; font-weight: 600; }
+  #drop { margin: 0 16px 16px; padding: 32px; border: 2px dashed #888; border-radius: 8px; text-align: center; }
   #drop.over { border-color: #06c; background: #eef5ff; }
   #pages canvas { display: block; margin: 16px auto; max-width: 100%; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.3); }
 </style>
 </head>
 <body>
-<div id="drop">Drop a PDF here, or <input type="file" id="file" accept="application/pdf"></div>
+<header>
+  <details id="loader" open>
+    <summary>
+      <img src="logo.svg" alt="">
+      <h1>pdf-tabulator</h1>
+      <span class="tagline">Play regular PDFs like a Tab</span>
+      <span id="filename"></span>
+    </summary>
+    <div id="drop">Drop a PDF here, or <input type="file" id="file" accept="application/pdf"></div>
+  </details>
+</header>
 <div id="pages"></div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script src="app.js"></script>
