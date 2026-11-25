@@ -10,8 +10,15 @@ const PAIRS = [
   { midi: 'cpoho.mid', pdfs: ['cpoho.pdf'] },
   { midi: 'dblues.mid', pdfs: ['dblues.pdf'] },
   { midi: 'etude1.mid', pdfs: ['etude1.pdf'] },
-  // Public-domain examples kept in the repo (see example_tabs/README.md).
-  { dir: 'example_tabs/', midi: 'ode_to_joy.mid', pdfs: ['ode_to_joy.pdf'] },
+  // Public-domain examples kept in the repo (see example_tabs/README.md),
+  // each a PDF and MIDI built from the same LilyPond source.
+  ...[
+    'ode_to_joy', 'greensleeves', 'amazing_grace', 'fur_elise', 'minuet_in_g',
+    'twinkle_twinkle', 'jingle_bells', 'silent_night', 'when_the_saints', 'brahms_lullaby',
+    'frere_jacques', 'yankee_doodle', 'mountain_king', 'eine_kleine_nachtmusik', 'deck_the_halls',
+    'we_wish_you', 'joy_to_the_world', 'row_your_boat', 'mary_had_a_little_lamb', 'london_bridge',
+    'happy_birthday',
+  ].map((name) => ({ dir: 'example_tabs/', midi: `${name}.mid`, pdfs: [`${name}.pdf`] })),
 ];
 
 const RHYTHM_TOLERANCE = 0.05; // beats
