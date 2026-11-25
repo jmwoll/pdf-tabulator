@@ -2,7 +2,7 @@
 pdfjsLib.GlobalWorkerOptions.workerSrc =
   'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
 
-const RENDER_SCALE = 2; // 2 x 72 dpi = 144 dpi bitmaps
+const RENDER_SCALE = 4; // 4 x 72 dpi = 288 dpi bitmaps; fret digits need the detail
 
 const drop = document.getElementById('drop');
 const fileInput = document.getElementById('file');
@@ -59,7 +59,11 @@ async function loadPdf(file) {
 
     const ink = binarize(ctx.getImageData(0, 0, canvas.width, canvas.height));
     const staffs = detectStaffs(ink);
-    for (const s of staffs) if (s.kind === 'tab') Object.assign(s, detectBars(ink, s));
+    for (const s of staffs) {
+      if (s.kind !== 'tab') continue;
+      Object.assign(s, detectBars(ink, s));
+      Object.assign(s, detectFrets(ink, s));
+    }
     console.log(`page ${n}:`, staffs);
     pageEl.appendChild(drawOverlay(canvas.width, canvas.height, staffs, barNo));
     for (const s of staffs) if (s.bars) barNo += s.bars.length;
@@ -99,7 +103,7 @@ function detectStaffs({ w, h, dark }) {
   //    below it (text and notes don't). Merge touching rows (a line can be
   //    2-3 px thick) into one line at their center. Requiring only 15% of the
   //    page width keeps short rows of music (e.g. a half-width last row).
-  const R = 4;
+  const R = 2 * RENDER_SCALE;
   const minLength = 0.15 * w;
   const isLine = (y) =>
     y >= R && y < h - R && rowCount[y] - Math.max(rowCount[y - R], rowCount[y + R]) >= minLength;
@@ -219,6 +223,204 @@ function detectBars({ w, dark }, staff) {
   return { barlines, bars };
 }
 
+// ---------------------------------------------------------------------------
+// Fret number detection
+//
+// Fret numbers sit centered on their string line, which usually runs straight
+// through them. Per string we look at a band of one string spacing around the
+// line, ignoring the line's own pixel rows:
+//   1. Runs of inked columns in the band are glyph candidates; a run needs at
+//      least one column with a few ink pixels (thin tie arcs don't count).
+//   2. Glyphs that continue above or below the band (the "TAB" clef letters)
+//      or are wider than a string spacing (tie arcs) are dropped.
+//   3. Each glyph is scaled to a small grid and compared with digits drawn in
+//      standard fonts at the same pixel height. On the line's own rows a pixel
+//      counts as ink only where the digit continues above and below the line.
+//   4. Digits right next to each other on one string form one number ("12").
+// Pages are rendered at 288 dpi for this: at 144 dpi a digit is ~7x10 px and
+// 0 / 8 / 9 come down to single pixels.
+// Returns { notes: [{ string: 1..6 (1 = top line = high e), x, fret, score, box }],
+//           rejected: [{ string, box, reason }] } (the latter for debugging).
+
+const GRID_W = 8, GRID_H = 12;
+const MAX_SCORE = 0.3; // worse matches are not taken for digits
+
+function detectFrets({ w, dark }, staff) {
+  const sp = staff.spacing;
+  const width = staff.x1 - staff.x0 + 1;
+
+  // Pixel rows that belong to a string line (most of the row inked).
+  const lineRow = new Set();
+  for (const L of staff.lines) {
+    for (let y = Math.floor(L) - 1; y <= Math.ceil(L) + 1; y++) {
+      let c = 0;
+      for (let x = staff.x0; x <= staff.x1; x++) c += dark[y * w + x];
+      if (c >= 0.5 * width) lineRow.add(y);
+    }
+  }
+  // Columns covered by bar lines.
+  const barCol = new Set();
+  for (const b of staff.barlines) for (let x = b.x0 - 1; x <= b.x1 + 1; x++) barCol.add(x);
+
+  const minInk = Math.max(2, Math.round(0.2 * sp));
+  const notes = [];
+  const rejected = []; // candidates that were not taken, for debugging
+  staff.lines.forEach((L, i) => {
+    const yTop = Math.round(L - sp / 2), yBot = Math.round(L + sp / 2);
+    const ink = (x, y) => !lineRow.has(y) && dark[y * w + x];
+    // Ink of the digit itself: on a line row, a pixel counts only if the digit
+    // continues right above and below the line (the sides of a 0, the waist of
+    // an 8), so the line itself disappears.
+    const digitInk = (x, y) => {
+      if (!lineRow.has(y)) return dark[y * w + x];
+      let ya = y, yb = y;
+      while (lineRow.has(ya)) ya--;
+      while (lineRow.has(yb)) yb++;
+      return dark[ya * w + x] && dark[yb * w + x];
+    };
+
+    // 1.-2. Runs of inked columns; a run is a digit candidate if at least one
+    //      column has real ink (thin parts like the flag of a 1 stay attached).
+    const runs = [];
+    for (let x = staff.x0; x <= staff.x1; x++) {
+      let c = 0;
+      if (!barCol.has(x)) for (let y = yTop; y <= yBot; y++) c += ink(x, y);
+      if (c === 0) continue;
+      const last = runs[runs.length - 1];
+      if (last && last.x1 === x - 1) {
+        last.x1 = x;
+        last.peak = Math.max(last.peak, c);
+      } else {
+        runs.push({ x0: x, x1: x, peak: c });
+      }
+    }
+
+    const digits = [];
+    for (const r of runs) {
+      if (r.peak < minInk) continue;
+      let top = Infinity, bottom = -Infinity, outside = false;
+      for (let x = r.x0; x <= r.x1; x++) {
+        for (let y = yTop; y <= yBot; y++) {
+          if (ink(x, y)) { top = Math.min(top, y); bottom = Math.max(bottom, y); }
+        }
+        if (ink(x, yTop - 1) || ink(x, yBot + 1)) outside = true;
+      }
+      const h = bottom - top + 1, wd = r.x1 - r.x0 + 1;
+      const box = { x0: r.x0, y0: top, w: wd, h };
+      const reason = outside ? 'taller than a digit' : h < 0.5 * sp ? 'too low' : wd > sp ? 'too wide' : null;
+      if (reason) {
+        rejected.push({ string: i + 1, box, reason });
+        continue;
+      }
+
+      // 3. Recognize.
+      const best = matchDigit(sampleGrid(digitInk, box), wd / h, h);
+      if (best.score <= MAX_SCORE) digits.push({ ...box, digit: best.digit, score: best.score });
+      else rejected.push({ string: i + 1, box, reason: `no digit (best ${best.digit}, ${best.score.toFixed(2)})` });
+    }
+
+    // 4. Join neighbouring digits into one fret number.
+    for (let k = 0; k < digits.length; k++) {
+      const d = digits[k];
+      const next = digits[k + 1];
+      if (next && next.x0 - (d.x0 + d.w) <= 0.3 * sp && d.digit >= 1 && d.digit <= 2) {
+        notes.push({
+          string: i + 1,
+          x: (d.x0 + next.x0 + next.w) / 2,
+          fret: d.digit * 10 + next.digit,
+          score: Math.max(d.score, next.score),
+          box: { x0: d.x0, y0: Math.min(d.y0, next.y0), x1: next.x0 + next.w, y1: Math.max(d.y0 + d.h, next.y0 + next.h) },
+        });
+        k++;
+      } else {
+        notes.push({
+          string: i + 1,
+          x: d.x0 + d.w / 2,
+          fret: d.digit,
+          score: d.score,
+          box: { x0: d.x0, y0: d.y0, x1: d.x0 + d.w, y1: d.y0 + d.h },
+        });
+      }
+    }
+  });
+  notes.sort((a, b) => a.x - b.x || a.string - b.string);
+  return { notes, rejected };
+}
+
+// Scale the box to a GRID_W x GRID_H grid of ink coverage (0..1), sampling
+// 3x3 points per cell.
+function sampleGrid(isInk, box) {
+  const g = new Float32Array(GRID_W * GRID_H);
+  for (let r = 0; r < GRID_H; r++) {
+    for (let c = 0; c < GRID_W; c++) {
+      let n = 0;
+      for (let sy = 0; sy < 3; sy++) {
+        for (let sx = 0; sx < 3; sx++) {
+          const x = Math.floor(box.x0 + ((c + (sx + 0.5) / 3) / GRID_W) * box.w);
+          const y = Math.floor(box.y0 + ((r + (sy + 0.5) / 3) / GRID_H) * box.h);
+          n += isInk(x, y) ? 1 : 0;
+        }
+      }
+      g[r * GRID_W + c] = n / 9;
+    }
+  }
+  return g;
+}
+
+const digitTemplates = new Map(); // digit height in px -> templates
+
+// Digits 0-9 drawn in a few common fonts and weights, as grids like the ones
+// above. They are drawn at the same pixel height as the digit being read, so
+// stroke thickness and pixel rounding look alike.
+function getDigitTemplates(height) {
+  if (digitTemplates.has(height)) return digitTemplates.get(height);
+  const templates = [];
+  digitTemplates.set(height, templates);
+  const size = 4 * height;
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  for (const font of ['Arial', 'Helvetica', 'sans-serif', 'Times New Roman', 'serif']) {
+    for (const weight of ['normal', 'bold']) for (let d = 0; d <= 9; d++) {
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, size, size);
+      ctx.fillStyle = '#000';
+      ctx.font = `${weight} ${height / 0.72}px ${font}`; // digits are ~0.72 em tall
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(d), height, size / 2);
+      const { dark } = binarize(ctx.getImageData(0, 0, size, size));
+      let x0 = size, y0 = size, x1 = -1, y1 = -1;
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          if (!dark[y * size + x]) continue;
+          x0 = Math.min(x0, x); x1 = Math.max(x1, x);
+          y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+        }
+      }
+      const box = { x0, y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+      templates.push({
+        digit: d,
+        grid: sampleGrid((x, y) => dark[y * size + x], box),
+        aspect: box.w / box.h,
+      });
+    }
+  }
+  return templates;
+}
+
+// Best matching digit: mean grid difference, plus a penalty when the
+// width/height ratio differs (keeps "1" apart from the others).
+function matchDigit(grid, aspect, height) {
+  let best = { digit: -1, score: Infinity };
+  for (const t of getDigitTemplates(height)) {
+    let sum = 0;
+    for (let i = 0; i < grid.length; i++) sum += Math.abs(grid[i] - t.grid[i]);
+    const score = sum / grid.length + 0.25 * Math.abs(Math.log(aspect / t.aspect));
+    if (score < best.score) best = { digit: t.digit, score };
+  }
+  return best;
+}
+
 // Debug overlay: a box around every detected staff; for TAB staffs also the
 // bar lines (red) and bar numbers, counted from firstBar + 1 in page order.
 function drawOverlay(w, h, staffs, firstBar) {
@@ -245,6 +447,20 @@ function drawOverlay(w, h, staffs, firstBar) {
       ctx.fillStyle = '#c00';
       s.bars.forEach((b, i) => ctx.fillText(String(firstBar + i + 1), b.x0 + 6, top + height + 16));
       firstBar += s.bars.length;
+      // Recognized fret numbers: a box on the digits, the value just right of it.
+      ctx.save();
+      ctx.font = 'bold 11px system-ui, sans-serif';
+      ctx.lineWidth = 1;
+      for (const n of s.notes) {
+        ctx.strokeStyle = ctx.fillStyle = n.score > MAX_SCORE * 0.7 ? '#e07000' : '#a0a';
+        ctx.strokeRect(n.box.x0 - 0.5, n.box.y0 - 0.5, n.box.x1 - n.box.x0 + 1, n.box.y1 - n.box.y0 + 1);
+        ctx.fillText(String(n.fret), n.box.x1 + 2, n.box.y0 + 4);
+      }
+      // Candidates that were not read as digits.
+      ctx.strokeStyle = '#e07000';
+      ctx.setLineDash([3, 2]);
+      for (const r of s.rejected) ctx.strokeRect(r.box.x0 - 0.5, r.box.y0 - 0.5, r.box.w + 1, r.box.h + 1);
+      ctx.restore();
     } else {
       ctx.strokeStyle = 'rgba(0, 150, 0, 0.7)';
       ctx.setLineDash([6, 4]);
