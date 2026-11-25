@@ -1,0 +1,212 @@
+// PDF-to-MIDI check: run every test PDF through the pipeline and compare the
+// exported MIDI with a reference MIDI of the same piece.
+
+const DIR = 'test/pdf_to_midi/';
+const PAIRS = [
+  { midi: 'AshokanFarewell.mid', pdfs: ['AshokanFarewell.pdf'] },
+  { midi: 'StrawberryFieldsForever.mid', pdfs: ['StrawberryFields.pdf', 'StrawberryFieldsForever_2.pdf', 'StrawberryFieldsForever_3.pdf'] },
+  { midi: 'aint_misbehavin.mid', pdfs: ['aint_misbehavin.pdf', 'aint_misbehavin_2.pdf', 'aint_misbehavin_3.pdf'] },
+  { midi: 'chromablues.mid', pdfs: ['chromablues.pdf'] },
+  { midi: 'cpoho.mid', pdfs: ['cpoho.pdf'] },
+  { midi: 'dblues.mid', pdfs: ['dblues.pdf'] },
+  { midi: 'etude1.mid', pdfs: ['etude1.pdf'] },
+];
+
+const RHYTHM_TOLERANCE = 0.05; // beats
+const DURATION_TOLERANCE = 0.1; // beats
+const VAL = {}; // per-PDF details, for poking at in the console
+
+// ---------------------------------------------------------------------------
+// Reading MIDI files: all note on/off pairs of all tracks, in beats.
+
+function parseMidi(bytes) {
+  const b = new Uint8Array(bytes);
+  const u32 = (i) => (b[i] << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3];
+  const u16 = (i) => (b[i] << 8) | b[i + 1];
+  if (String.fromCharCode(...b.slice(0, 4)) !== 'MThd') throw new Error('not a MIDI file');
+  const tracks = u16(10), division = u16(12);
+  const notes = [];
+  let i = 8 + u32(4);
+  for (let k = 0; k < tracks; k++) {
+    const end = i + 8 + u32(i + 4);
+    let j = i + 8, tick = 0, status = 0;
+    const open = new Map();
+    const vlq = () => {
+      let v = 0, c;
+      do { c = b[j++]; v = (v << 7) | (c & 0x7f); } while (c & 0x80);
+      return v;
+    };
+    while (j < end) {
+      tick += vlq();
+      // (Read the length first: `j += vlq()` would use j from before vlq moved it.)
+      if (b[j] === 0xff) { j += 2; const len = vlq(); j += len; continue; }
+      if (b[j] === 0xf0 || b[j] === 0xf7) { j++; const len = vlq(); j += len; continue; }
+      if (b[j] & 0x80) status = b[j++];
+      const type = status & 0xf0, ch = status & 0x0f;
+      const d1 = b[j], d2 = b[j + 1];
+      j += type === 0xc0 || type === 0xd0 ? 1 : 2;
+      const key = ch * 128 + d1;
+      if (type === 0x90 && d2 > 0) open.set(key, tick);
+      else if ((type === 0x80 || type === 0x90) && open.has(key)) {
+        const start = open.get(key);
+        open.delete(key);
+        if (ch !== 9) notes.push({ onset: start / division, duration: (tick - start) / division, midi: d1 });
+      }
+    }
+    i = end;
+  }
+  return notes.sort((a, c) => a.onset - c.onset || a.midi - c.midi);
+}
+
+// ---------------------------------------------------------------------------
+// Comparing two note lists.
+//
+// Notes are grouped into events (same onset). The two event sequences are
+// aligned with dynamic programming, scoring each pair of events by how many
+// pitches they share, so missing or extra notes, repeats played only in one of
+// them, and different start times don't throw the comparison off. All
+// transpositions -12..12 are tried (a capo shifts every pitch), and the best
+// one is kept.
+
+function toEvents(notes) {
+  const events = [];
+  for (const n of notes) {
+    const t = Math.round(n.onset * 48) / 48;
+    const last = events[events.length - 1];
+    if (last && last.t === t) last.notes.push(n);
+    else events.push({ t, notes: [n] });
+  }
+  return events;
+}
+
+// Local alignment: every skipped event costs a little, so the matches form one
+// compact stretch (a reference that covers only the first bars must not pick
+// its notes from all over the piece), while skipping a whole repeated section
+// is still cheaper than losing its notes.
+const GAP = 0.1;
+
+function align(R, O, shift) {
+  const n = R.length, m = O.length;
+  const shared = (r, o) => {
+    let c = 0;
+    for (const a of r.notes) if (o.notes.some((b) => b.midi + shift === a.midi)) c++;
+    return c;
+  };
+  const dp = Array.from({ length: n + 1 }, () => new Float64Array(m + 1));
+  let best = 0, bi = 0, bj = 0;
+  for (let i = 1; i <= n; i++) {
+    for (let j = 1; j <= m; j++) {
+      const s = shared(R[i - 1], O[j - 1]);
+      const v = Math.max(0, dp[i - 1][j] - GAP, dp[i][j - 1] - GAP, s ? dp[i - 1][j - 1] + s : -Infinity);
+      dp[i][j] = v;
+      if (v > best) { best = v; bi = i; bj = j; }
+    }
+  }
+  const pairs = [];
+  for (let i = bi, j = bj; i > 0 && j > 0 && dp[i][j] > 0; ) {
+    const s = shared(R[i - 1], O[j - 1]);
+    if (s && Math.abs(dp[i][j] - (dp[i - 1][j - 1] + s)) < 1e-9) { pairs.push([i - 1, j - 1]); i--; j--; }
+    else if (Math.abs(dp[i][j] - (dp[i - 1][j] - GAP)) < 1e-9) i--;
+    else j--;
+  }
+  return { score: best, pairs: pairs.reverse() };
+}
+
+function compare(ref, ours) {
+  const R = toEvents(ref), O = toEvents(ours);
+  let best = null;
+  for (let shift = -12; shift <= 12; shift++) {
+    const a = align(R, O, shift);
+    if (!best || a.score > best.score || (a.score === best.score && Math.abs(shift) < Math.abs(best.shift))) best = { ...a, shift };
+  }
+  const { pairs, shift } = best;
+  const matchedNotes = [];
+  for (const [i, j] of pairs) {
+    const used = new Set();
+    for (const r of R[i].notes) {
+      const o = O[j].notes.find((b) => !used.has(b) && b.midi + shift === r.midi);
+      if (o) { used.add(o); matchedNotes.push([r, o]); }
+    }
+  }
+  let rhythmOk = 0;
+  for (let k = 1; k < pairs.length; k++) {
+    const dr = R[pairs[k][0]].t - R[pairs[k - 1][0]].t;
+    const dO = O[pairs[k][1]].t - O[pairs[k - 1][1]].t;
+    if (Math.abs(dr - dO) <= RHYTHM_TOLERANCE) rhythmOk++;
+  }
+  const durOk = matchedNotes.filter(([r, o]) => Math.abs(r.duration - o.duration) <= DURATION_TOLERANCE).length;
+  // Precision only over the stretch of our notes that lines up with the
+  // reference (a reference may cover only part of the piece).
+  const span = pairs.length ? O.slice(pairs[0][1], pairs[pairs.length - 1][1] + 1) : [];
+  const spanNotes = span.reduce((a, e) => a + e.notes.length, 0);
+  return {
+    shift,
+    recall: matchedNotes.length / ref.length,
+    precision: spanNotes ? matchedNotes.length / spanNotes : 0,
+    rhythm: pairs.length > 1 ? rhythmOk / (pairs.length - 1) : 0,
+    duration: matchedNotes.length ? durOk / matchedNotes.length : 0,
+    pairs, R, O, matchedNotes,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Running all pairs.
+
+const fetchBytes = async (name) => {
+  const r = await fetch(DIR + name);
+  if (!r.ok) throw new Error(`${name}: ${r.status}`);
+  return r.arrayBuffer();
+};
+
+const pct = (v) => `${Math.round(v * 100)}%`;
+const grade = (v) => (v >= 0.9 ? 'good' : v >= 0.6 ? 'fair' : 'bad');
+
+async function run() {
+  const tbody = document.querySelector('#results tbody');
+  const status = document.getElementById('status');
+  const totals = { ref: 0, ours: 0, matched: 0 };
+  for (const pair of PAIRS) {
+    let ref;
+    try {
+      ref = parseMidi(await fetchBytes(pair.midi));
+    } catch (e) {
+      tbody.insertAdjacentHTML('beforeend', `<tr><td>${pair.midi}</td><td class="text bad" colspan="11">${e.message}</td></tr>`);
+      continue;
+    }
+    for (const pdf of pair.pdfs) {
+      status.textContent = `Analyzing ${pdf}…`;
+      const row = document.createElement('tr');
+      tbody.appendChild(row);
+      try {
+        const t0 = performance.now();
+        await loadPdf(new File([await fetchBytes(pdf)], pdf));
+        const ours = parseMidi(writeMidi(lastScore).buffer);
+        const c = compare(ref, ours);
+        const bars = {};
+        for (const t of lastScore.tabs) for (const b of t.barInfo) bars[b.status] = (bars[b.status] || 0) + 1;
+        VAL[pdf] = { ...c, ref, ours, score: lastScore };
+        totals.ref += ref.length;
+        totals.ours += ours.length;
+        totals.matched += c.matchedNotes.length;
+        const end = (ns) => Math.max(0, ...ns.map((n) => n.onset + n.duration));
+        row.innerHTML = `<td>${pdf}</td><td class="text">${pair.midi}</td><td>${ref.length}</td><td>${ours.length}</td>
+          <td>${c.shift > 0 ? '+' : ''}${c.shift}</td>
+          <td class="${grade(c.recall)}">${pct(c.recall)}</td><td class="${grade(c.precision)}">${pct(c.precision)}</td>
+          <td class="${grade(c.rhythm)}">${pct(c.rhythm)}</td><td class="${grade(c.duration)}">${pct(c.duration)}</td>
+          <td>${Math.round(end(ref))}</td><td>${Math.round(end(ours))}</td>
+          <td class="text">${lastScore.beatsPerBar} beats/bar; bars ${Object.entries(bars).map(([k, v]) => `${v} ${k}`).join(', ')}; ${Math.round(performance.now() - t0)} ms</td>`;
+      } catch (e) {
+        console.error(e);
+        row.innerHTML = `<td>${pdf}</td><td class="text">${pair.midi}</td><td class="text bad" colspan="10">${e.message}</td>`;
+      }
+    }
+  }
+  tbody.insertAdjacentHTML(
+    'beforeend',
+    `<tr class="total"><td>All</td><td></td><td>${totals.ref}</td><td>${totals.ours}</td><td></td>
+     <td colspan="7" class="text">${totals.matched} reference notes found (each PDF counted against its reference)</td></tr>`,
+  );
+  status.textContent = 'Done.';
+}
+
+run();

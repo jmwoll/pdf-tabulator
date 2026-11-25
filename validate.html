@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDF-to-MIDI check</title>
+<link rel="icon" href="logo.svg">
+<style>
+  body { margin: 0; padding: 16px; font-family: system-ui, sans-serif; background: #fff; color: #222; }
+  h1 { margin: 0 0 4px; font-size: 1.25rem; }
+  p { margin: 0 0 16px; color: #555; max-width: 60em; }
+  table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { padding: 4px 10px; border-bottom: 1px solid #ddd; text-align: right; }
+  th:first-child, td:first-child, td.text { text-align: left; }
+  th { background: #f4f4f4; position: sticky; top: 0; }
+  td.good { color: #080; } td.fair { color: #b60; } td.bad { color: #c00; font-weight: 600; }
+  tr.total td { font-weight: 600; border-top: 2px solid #888; }
+  #status { margin: 12px 0; color: #555; }
+  /* The analysis renders pages into this hidden area. */
+  #work { position: absolute; left: -99999px; top: 0; width: 1200px; }
+</style>
+</head>
+<body>
+<h1>PDF-to-MIDI check</h1>
+<p>Each PDF in <code>test/pdf_to_midi/</code> goes through the full pipeline and MIDI export;
+the exported MIDI is read back and compared note by note with the reference MIDI of the same
+piece. Recall: share of reference notes found. Precision: share of our notes (within the
+matched stretch) that are in the reference. Rhythm: matched consecutive notes whose time
+distance agrees. Duration: matched notes whose length agrees.</p>
+<div id="status">Starting…</div>
+<table id="results">
+  <thead><tr>
+    <th>PDF</th><th>Reference</th><th>Ref notes</th><th>Our notes</th><th>Transpose</th>
+    <th>Recall</th><th>Precision</th><th>Rhythm</th><th>Duration</th><th>Ref beats</th><th>Our beats</th><th class="text">Notes</th>
+  </tr></thead>
+  <tbody></tbody>
+</table>
+
+<!-- What app.js expects to find; kept out of sight. -->
+<div id="work">
+  <details id="loader"><summary><span id="filename"></span></summary><div id="drop"><input type="file" id="file"></div></details>
+  <div id="pages"></div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="app.js"></script>
+<script src="validate.js"></script>
+</body>
+</html>

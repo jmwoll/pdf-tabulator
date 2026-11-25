@@ -16,6 +16,7 @@
   h1 { margin: 0; font-size: 1.25rem; }
   .tagline { color: #666; }
   #filename { color: #06c; font-weight: 600; }
+  #midi { padding: 4px 10px; border: 1px solid #06c; border-radius: 4px; color: #06c; text-decoration: none; }
   #drop { margin: 0 16px 16px; padding: 32px; border: 2px dashed #888; border-radius: 8px; text-align: center; }
   #drop.over { border-color: #06c; background: #eef5ff; }
   .page { position: relative; margin: 16px auto; max-width: 100%; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.3); }
@@ -31,6 +32,7 @@
       <h1>pdf-tabulator</h1>
       <span class="tagline">Play regular PDFs like a Tab</span>
       <span id="filename"></span>
+      <a id="midi" hidden>Download MIDI</a>
     </summary>
     <div id="drop">Drop a PDF here, or <input type="file" id="file" accept="application/pdf"></div>
   </details>

@@ -75,6 +75,15 @@ async function loadPdf(file) {
     p.pageEl.appendChild(drawOverlay(p.w, p.h, p.staffs, barNo));
     for (const s of p.staffs) if (s.bars) barNo += s.bars.length;
   }
+
+  // PDF-to-MIDI: offer the result as a download.
+  const link = document.getElementById('midi');
+  if (link) {
+    if (link.href) URL.revokeObjectURL(link.href);
+    link.href = URL.createObjectURL(new Blob([writeMidi(lastScore)], { type: 'audio/midi' }));
+    link.download = file.name.replace(/\.pdf$/i, '') + '.mid';
+    link.hidden = false;
+  }
 }
 
 let lastScore = null; // the analysis of the most recently loaded PDF
@@ -97,6 +106,7 @@ function analyzeStaffs(ink, staffs) {
       Object.assign(notation, detectHeads(ink, notation, s.lines[0] - s.spacing));
       checkPitches(s, notation.heads);
       for (const h of notation.heads) readNoteShape(ink, notation, h);
+      notation.timeSig = detectTimeSignature(ink, notation);
     }
     notation = null;
   }
@@ -209,9 +219,19 @@ function detectStaffs({ w, h, dark }) {
 // Returns { barlines: [{ x0, x1, double }], bars: [{ x0, x1 }] }.
 
 function detectBars({ w, dark }, staff) {
+  const sp = staff.spacing;
   const top = Math.round(staff.lines[0]);
   const bottom = Math.round(staff.lines[staff.lines.length - 1]);
   const need = 0.9 * (bottom - top + 1);
+  // Some tabs (e.g. TablEdit) hang a rhythm stem below every fret number. A
+  // stem from a note on the top string spans ~90% of the staff too, but it
+  // starts below that number and runs on far below the bottom string; a bar
+  // line starts at the top string and ends at the bottom one.
+  const inked = (x, y0, y1) => {
+    let c = 0;
+    for (let y = Math.round(y0); y <= Math.round(y1); y++) c += dark[y * w + x];
+    return c / (Math.round(y1) - Math.round(y0) + 1);
+  };
 
   // 1. Columns inked over (nearly) the full staff height; merge touching columns.
   const runs = [];
@@ -219,6 +239,7 @@ function detectBars({ w, dark }, staff) {
     let c = 0;
     for (let y = top; y <= bottom; y++) c += dark[y * w + x];
     if (c < need) continue;
+    if (inked(x, top, top + 0.3 * sp) < 0.8 || inked(x, bottom + 0.3 * sp, bottom + 0.8 * sp) > 0.8) continue;
     const last = runs[runs.length - 1];
     if (last && last.x1 === x - 1) last.x1 = x;
     else runs.push({ x0: x, x1: x });
@@ -247,12 +268,79 @@ function detectBars({ w, dark }, staff) {
     barlines.push({ x0: staff.x1, x1: staff.x1, double: false });
   }
 
-  // 4. Bars are the spaces between consecutive bar lines.
+  // 4. Repeat signs: a double bar line with two dots beside it, one above and
+  //    one below the middle of the staff. Dots on the right start a repeat,
+  //    on the left end one. Dots may sit on a string line, so on line rows a
+  //    pixel counts only where ink continues above and below the line.
+  const onLine = (y) => staff.lines.some((l) => Math.abs(y - l) <= 2);
+  const inkAt = (x, y) => {
+    if (!onLine(y)) return dark[y * w + x];
+    let ya = y, yb = y;
+    while (onLine(ya)) ya--;
+    while (onLine(yb)) yb++;
+    return dark[ya * w + x] && dark[yb * w + x];
+  };
+  const mid = (staff.lines[0] + staff.lines[staff.lines.length - 1]) / 2;
+  const dotsBeside = (xa, xb) => {
+    const dots = findBlobs(inkAt, Math.round(xa), Math.round(staff.lines[1]), Math.round(xb), Math.round(staff.lines[4])).filter(
+      (b) => b.w >= 0.15 * sp && b.w <= 0.5 * sp && b.h >= 0.15 * sp && b.h <= 0.5 * sp && b.fill >= 0.6,
+    );
+    return dots.some((a) => dots.some((c) => c.y > a.y + 0.5 * sp && Math.abs(c.x - a.x) <= 0.2 * sp && Math.abs((a.y + c.y) / 2 - mid) <= 0.3 * sp));
+  };
+  for (const b of barlines) {
+    b.repeatStart = b.double && dotsBeside(b.x1 + 2, b.x1 + 0.8 * sp);
+    b.repeatEnd = b.double && dotsBeside(b.x0 - 0.8 * sp, b.x0 - 2);
+  }
+
+  // 5. Bars are the spaces between consecutive bar lines. A very short first
+  //    "bar" is the row's label area (string names before a repeat sign).
   const bars = [];
   for (let i = 1; i < barlines.length; i++) {
-    bars.push({ x0: barlines[i - 1].x1, x1: barlines[i].x0 });
+    bars.push({
+      x0: barlines[i - 1].x1,
+      x1: barlines[i].x0,
+      repeatStart: barlines[i - 1].repeatStart,
+      repeatEnd: barlines[i].repeatEnd,
+    });
   }
+  if (bars.length > 1 && bars[0].x1 - bars[0].x0 < 5 * sp) bars.shift();
   return { barlines, bars };
+}
+
+// Connected ink blobs inside a rectangle (4-connected), where inkAt(x, y)
+// says what counts as ink. Returns [{ x, y, w, h, fill }] (center, size in
+// px, share of the bounding box that is ink).
+function findBlobs(inkAt, x0, y0, x1, y1) {
+  const W = x1 - x0 + 1, H = y1 - y0 + 1;
+  if (W <= 0 || H <= 0) return [];
+  const at = (x, y) => inkAt(x + x0, y + y0);
+  const seen = new Uint8Array(W * H);
+  const out = [];
+  for (let i = 0; i < W * H; i++) {
+    const sx = i % W, sy = (i / W) | 0;
+    if (seen[i] || !at(sx, sy)) continue;
+    let n = 0, bx0 = W, by0 = H, bx1 = -1, by1 = -1;
+    const stack = [i];
+    seen[i] = 1;
+    while (stack.length) {
+      const j = stack.pop();
+      const x = j % W, y = (j / W) | 0;
+      n++;
+      bx0 = Math.min(bx0, x); bx1 = Math.max(bx1, x);
+      by0 = Math.min(by0, y); by1 = Math.max(by1, y);
+      for (const [nx, ny] of [[x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1]]) {
+        if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+        const k = ny * W + nx;
+        if (!seen[k] && at(nx, ny)) {
+          seen[k] = 1;
+          stack.push(k);
+        }
+      }
+    }
+    const bw = bx1 - bx0 + 1, bh = by1 - by0 + 1;
+    out.push({ x: x0 + (bx0 + bx1) / 2, y: y0 + (by0 + by1) / 2, w: bw, h: bh, fill: n / (bw * bh) });
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -294,27 +382,57 @@ function detectFrets({ w, dark }, staff) {
   const barCol = new Set();
   for (const b of staff.barlines) for (let x = b.x0 - 1; x <= b.x1 + 1; x++) barCol.add(x);
 
+  // Rhythm stems (TablEdit and similar hang one below every fret number):
+  // vertical ink runs longer than a string spacing with nothing beside them.
+  // They are not part of any digit.
+  const SY0 = Math.max(0, Math.round(staff.lines[0] - sp));
+  const SY1 = Math.round(staff.lines[5] + 4 * sp);
+  const SH = SY1 - SY0 + 1;
+  const stem = new Uint8Array(width * SH);
+  const side = Math.max(3, Math.round(0.08 * sp));
+  for (let x = staff.x0 + side; x <= staff.x1 - side; x++) {
+    for (let y = SY0; y <= SY1; y++) {
+      if (!dark[y * w + x]) continue;
+      const start = y;
+      while (y + 1 <= SY1 && dark[(y + 1) * w + x]) y++;
+      if (y - start + 1 < sp) continue;
+      let beside = 0, rows = 0;
+      for (let yy = start; yy <= y; yy++) {
+        if (lineRow.has(yy)) continue;
+        rows++;
+        if (dark[yy * w + x - side] || dark[yy * w + x + side]) beside++;
+      }
+      if (beside <= 0.3 * rows) for (let yy = start; yy <= y; yy++) stem[(yy - SY0) * width + x - staff.x0] = 1;
+    }
+  }
+  const isStem = (x, y) => y >= SY0 && y <= SY1 && stem[(y - SY0) * width + x - staff.x0] === 1;
+  const ink0 = (x, y) => dark[y * w + x] && !isStem(x, y);
+
+  // Only look inside the bars (not at a label area before the first bar).
+  const X0 = staff.bars.length ? staff.bars[0].x0 : staff.x0;
+  const X1 = staff.bars.length ? staff.bars[staff.bars.length - 1].x1 : staff.x1;
+
   const minInk = Math.max(2, Math.round(0.2 * sp));
   const notes = [];
   const rejected = []; // candidates that were not taken, for debugging
   staff.lines.forEach((L, i) => {
     const yTop = Math.round(L - sp / 2), yBot = Math.round(L + sp / 2);
-    const ink = (x, y) => !lineRow.has(y) && dark[y * w + x];
+    const ink = (x, y) => !lineRow.has(y) && ink0(x, y);
     // Ink of the digit itself: on a line row, a pixel counts only if the digit
     // continues right above and below the line (the sides of a 0, the waist of
     // an 8), so the line itself disappears.
     const digitInk = (x, y) => {
-      if (!lineRow.has(y)) return dark[y * w + x];
+      if (!lineRow.has(y)) return ink0(x, y);
       let ya = y, yb = y;
       while (lineRow.has(ya)) ya--;
       while (lineRow.has(yb)) yb++;
-      return dark[ya * w + x] && dark[yb * w + x];
+      return ink0(x, ya) && ink0(x, yb);
     };
 
     // 1.-2. Runs of inked columns; a run is a digit candidate if at least one
     //      column has real ink (thin parts like the flag of a 1 stay attached).
     const runs = [];
-    for (let x = staff.x0; x <= staff.x1; x++) {
+    for (let x = X0; x <= X1; x++) {
       let c = 0;
       if (!barCol.has(x)) for (let y = yTop; y <= yBot; y++) c += ink(x, y);
       if (c === 0) continue;
@@ -698,6 +816,77 @@ function checkPitches(tab, heads) {
 }
 
 // ---------------------------------------------------------------------------
+// Time signature
+//
+// Two digits stacked in a notation staff, at its start or wherever the meter
+// changes: the top one fills the upper two spaces, the bottom one the lower
+// two. Clef, sharps / flats and stems reach beyond those halves and are
+// dropped by the same "continues outside the band" test as the TAB clef;
+// note heads are too short. Digits are read with the fret-digit templates.
+// Returns [{ x, num, den, beats }] (beats = quarter notes per bar), by x.
+
+function detectTimeSignature({ w, dark }, staff) {
+  const sp = staff.spacing;
+  const L = staff.lines;
+  const xEnd = staff.x1;
+  const lineRow = new Set();
+  for (const l of L) {
+    for (let y = Math.floor(l) - 2; y <= Math.ceil(l) + 2; y++) {
+      let c = 0;
+      for (let x = staff.x0; x <= staff.x1; x++) c += dark[y * w + x];
+      if (c >= 0.5 * (staff.x1 - staff.x0 + 1)) lineRow.add(y);
+    }
+  }
+  const ink = (x, y) => !lineRow.has(y) && dark[y * w + x];
+  const digitInk = (x, y) => {
+    if (!lineRow.has(y)) return dark[y * w + x];
+    let ya = y, yb = y;
+    while (lineRow.has(ya)) ya--;
+    while (lineRow.has(yb)) yb++;
+    return dark[ya * w + x] && dark[yb * w + x];
+  };
+  // The two digits meet at the middle line, so only the band's outer edge is
+  // checked for glyphs reaching beyond it.
+  const readBand = (yTop, yBot, outerY) => {
+    const found = [];
+    let run = null;
+    const finish = () => {
+      if (!run) return;
+      let top = Infinity, bottom = -Infinity, outside = false;
+      for (let x = run.x0; x <= run.x1; x++) {
+        for (let y = yTop; y <= yBot; y++) if (ink(x, y)) { top = Math.min(top, y); bottom = Math.max(bottom, y); }
+        if (ink(x, outerY)) outside = true;
+      }
+      const h = bottom - top + 1, wd = run.x1 - run.x0 + 1;
+      if (!outside && h >= 1.5 * sp && wd >= 0.5 * sp && wd <= 2 * sp) {
+        const box = { x0: run.x0, y0: top, w: wd, h };
+        const best = matchDigit(sampleGrid(digitInk, box), wd / h, h);
+        if (best.score <= MAX_SCORE) found.push({ x: run.x0 + wd / 2, digit: best.digit });
+      }
+      run = null;
+    };
+    for (let x = staff.x0; x <= xEnd; x++) {
+      let c = 0;
+      for (let y = yTop; y <= yBot; y++) c += ink(x, y);
+      if (c) {
+        if (run) run.x1 = x;
+        else run = { x0: x, x1: x };
+      } else finish();
+    }
+    finish();
+    return found;
+  };
+  const upper = readBand(Math.round(L[0]), Math.round(L[2]), Math.round(L[0] - 0.2 * sp));
+  const lower = readBand(Math.round(L[2]), Math.round(L[4]), Math.round(L[4] + 0.2 * sp));
+  const found = [];
+  for (const u of upper) {
+    const d = lower.find((l) => Math.abs(l.x - u.x) <= 0.7 * sp);
+    if (d && [2, 4, 8, 16].includes(d.digit) && u.digit > 0) found.push({ x: u.x, num: u.digit, den: d.digit, beats: (u.digit * 4) / d.digit });
+  }
+  return found;
+}
+
+// ---------------------------------------------------------------------------
 // Note values
 //
 // A head's value comes from its shape: hollow without stem = whole (4 beats),
@@ -791,24 +980,34 @@ function computeTiming(tabs) {
     });
   }
 
-  // Bar length: the most common largest voice sum.
+  // Bar length: the usual meter that most bars' largest voice sum matches
+  // (4 when nothing matches, e.g. tab-only music).
+  const METERS = [4, 3, 2, 6]; // beats (quarter notes): 4/4, 3/4 or 6/8, 2/4, 6/4 or 12/8
   const tally = new Map();
   for (const b of bars) {
     if (!b.splits) continue;
     const top = Math.max(...b.splits.flatMap((s) => s.map((v) => v.sum)));
-    tally.set(top, (tally.get(top) || 0) + 1);
+    if (METERS.includes(top)) tally.set(top, (tally.get(top) || 0) + 1);
   }
-  const beatsPerBar = tally.size ? [...tally].sort((a, b) => b[1] - a[1])[0][0] : 4;
+  const guessed = tally.size ? [...tally].sort((a, b) => b[1] - a[1] || METERS.indexOf(a[0]) - METERS.indexOf(b[0]))[0][0] : 4;
+  // A printed time signature wins over the guess. It holds from the bar it is
+  // printed in (or the row's first bar, if printed before it) until the next.
+  const printed = tabs.find((t) => t.notation?.timeSig?.length)?.notation.timeSig[0];
+  const beatsPerBar = printed ? printed.beats : guessed;
 
   // Pass 2: onsets.
-  let start = 0;
+  let start = 0, meter = beatsPerBar;
   const events = [];
   for (const b of bars) {
+    const sigs = b.tab.notation?.timeSig || [];
+    const first = b.bar === b.tab.bars[0];
+    const here = sigs.filter((s) => s.x < b.bar.x1 && (first || s.x >= b.bar.x0));
+    if (here.length) meter = here[here.length - 1].beats;
     b.start = start;
-    b.length = beatsPerBar;
-    start += beatsPerBar;
-    if (b.splits) placeNotationBar(b, beatsPerBar, events);
-    else placeTabOnlyBar(b, beatsPerBar);
+    b.length = meter;
+    start += meter;
+    if (b.splits) placeNotationBar(b, meter, events);
+    else placeTabOnlyBar(b, meter);
   }
 
   // Pass 3: ties.
@@ -826,11 +1025,35 @@ function computeTiming(tabs) {
     }
   }
 
+  // Playing order: repeat signs send playback back once to the last start
+  // repeat (or the beginning). Each bar's notes are laid out again on every
+  // pass. (Not handled yet: 1st/2nd endings, D.S. / D.C. / Coda.)
+  const order = [];
+  for (let i = 0, from = 0, back = new Set(); i < bars.length; ) {
+    if (bars[i].bar.repeatStart) from = i;
+    order.push(i);
+    if (bars[i].bar.repeatEnd && !back.has(i)) {
+      back.add(i);
+      i = from;
+    } else i++;
+  }
+  const performance = [];
+  let t = 0;
+  for (const i of order) {
+    const b = bars[i];
+    for (const n of b.tab.notes) {
+      if (n.x <= b.bar.x0 || n.x >= b.bar.x1 || n.onset === undefined) continue;
+      performance.push({ midi: n.midi, onset: t + n.onset - b.start, duration: n.duration });
+    }
+    t += b.length;
+  }
+  performance.sort((a, c) => a.onset - c.onset || a.midi - c.midi);
+
   for (const b of bars) {
     delete b.splits;
     delete b.tab;
   }
-  return { beatsPerBar, totalBeats: start };
+  return { beatsPerBar, totalBeats: start, playOrder: order, performance };
 }
 
 // The two ways to split a bar's heads into voices; each voice is a list of
@@ -948,6 +1171,58 @@ function placeByX(notes, b, L, timeAt) {
     const next = onsets.find((o) => o > t) ?? L;
     n.onset = b.start + t;
     n.duration = next - t;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// MIDI export
+//
+// A standard MIDI file (format 0, one track): tempo, time signature, an
+// acoustic guitar program and one note on / note off pair per played note, in
+// playing order (repeats played out). Times are in beats (quarter notes).
+
+const MIDI_TICKS = 480; // per quarter note
+
+function writeMidi(score, { bpm = 100, program = 25 } = {}) {
+  const events = []; // [tick, order, bytes]; note offs sort before note ons at the same tick
+  const notes = score.performance.filter((n) => n.duration > 0);
+  for (const n of notes) {
+    const on = Math.round(n.onset * MIDI_TICKS);
+    const off = Math.round((n.onset + n.duration) * MIDI_TICKS);
+    events.push([on, 1, [0x90, n.midi, 80]]);
+    events.push([off, 0, [0x80, n.midi, 0]]);
+  }
+  events.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+
+  const beats = score.beatsPerBar || 4;
+  const header = [
+    [0, 0, [0xff, 0x51, 3, ...int(Math.round(60e6 / bpm), 3)]], // tempo
+    [0, 0, [0xff, 0x58, 4, beats, 2, 24, 8]], // time signature beats/4
+    [0, 0, [0xc0, program]],
+  ];
+  const track = [];
+  let last = 0;
+  for (const [tick, , bytes] of [...header, ...events]) {
+    track.push(...vlq(tick - last), ...bytes);
+    last = tick;
+  }
+  track.push(0, 0xff, 0x2f, 0); // end of track
+
+  return new Uint8Array([
+    ...ascii('MThd'), ...int(6, 4), ...int(0, 2), ...int(1, 2), ...int(MIDI_TICKS, 2),
+    ...ascii('MTrk'), ...int(track.length, 4), ...track,
+  ]);
+
+  function int(v, bytes) {
+    return Array.from({ length: bytes }, (_, i) => (v >> (8 * (bytes - 1 - i))) & 0xff);
+  }
+  function vlq(v) {
+    const out = [v & 0x7f];
+    while ((v >>= 7)) out.unshift((v & 0x7f) | 0x80);
+    return out;
+  }
+  function ascii(s) {
+    return [...s].map((c) => c.charCodeAt(0));
   }
 }
 
