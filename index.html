@@ -18,7 +18,9 @@
   #filename { color: #06c; font-weight: 600; }
   #drop { margin: 0 16px 16px; padding: 32px; border: 2px dashed #888; border-radius: 8px; text-align: center; }
   #drop.over { border-color: #06c; background: #eef5ff; }
-  #pages canvas { display: block; margin: 16px auto; max-width: 100%; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.3); }
+  .page { position: relative; margin: 16px auto; max-width: 100%; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.3); }
+  .page canvas { display: block; width: 100%; }
+  .page .overlay { position: absolute; inset: 0; height: 100%; pointer-events: none; }
 </style>
 </head>
 <body>
