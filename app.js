@@ -1259,6 +1259,8 @@ function createPlayer() {
     play: document.getElementById('play'),
     tempo: document.getElementById('tempo'),
     analysis: document.getElementById('analysis'),
+    along: document.getElementById('playalong'),
+    status: document.getElementById('listen-status'),
   };
   if (!ui.controls) return null; // e.g. validate.html: analysis only
 
@@ -1283,7 +1285,7 @@ function createPlayer() {
     ui.controls.hidden = !s.performance.length;
   }
 
-  function start(fromBeat) {
+  function ensureAudio() {
     if (!audio) {
       audio = new AudioContext();
       const comp = audio.createDynamicsCompressor();
@@ -1292,6 +1294,11 @@ function createPlayer() {
       out.connect(comp).connect(audio.destination);
     }
     audio.resume();
+  }
+
+  function start(fromBeat) {
+    stopAlong();
+    ensureAudio();
     playing = true;
     startBeat = fromBeat;
     startTime = audio.currentTime + 0.05;
@@ -1323,6 +1330,7 @@ function createPlayer() {
 
   function stop() {
     halt();
+    stopAlong();
     pos = 0;
     seg = 0;
     row = null;
@@ -1452,11 +1460,118 @@ function createPlayer() {
       const r = page.pageEl.getBoundingClientRect();
       const y = window.scrollY + r.top + (rowTop(e.tab) / page.h) * r.height;
       const header = document.querySelector('header')?.offsetHeight || 0;
-      window.scrollTo({ top: Math.max(0, y - header - 16), behavior: playing ? 'smooth' : 'auto' });
+      window.scrollTo({ top: Math.max(0, y - header - 16), behavior: playing || along ? 'smooth' : 'auto' });
     }
   }
 
+  // Play-along: listen to the player (microphone) and follow the score.
+  // For trying it out without a guitar, ?listen=<audio file URL> plays that
+  // file and listens to it instead.
+  let along = null; // { stream, nodes, follower, ... } while listening
+  const TAP = `class Tap extends AudioWorkletProcessor {
+    process(inputs) {
+      const ch = inputs[0];
+      if (ch && ch.length) {
+        const mono = new Float32Array(ch[0].length);
+        for (const c of ch) for (let i = 0; i < mono.length; i++) mono[i] += c[i] / ch.length;
+        this.port.postMessage(mono, [mono.buffer]);
+      }
+      return true;
+    }
+  }
+  registerProcessor('tap', Tap);`;
+  let tapLoaded = false;
+
+  async function startAlong() {
+    halt();
+    ensureAudio();
+    const testFile = new URLSearchParams(location.search).get('listen');
+    ui.along.textContent = '■ Stop';
+    ui.status.textContent = testFile ? 'Listening to the test file…' : 'Allow the microphone…';
+    const session = { nodes: [] };
+    along = session;
+    try {
+      if (!tapLoaded) {
+        await audio.audioWorklet.addModule(URL.createObjectURL(new Blob([TAP], { type: 'text/javascript' })));
+        tapLoaded = true;
+      }
+      let source;
+      if (testFile) {
+        const el = new Audio(testFile);
+        session.element = el;
+        source = audio.createMediaElementSource(el);
+        source.connect(audio.destination); // hear it too
+      } else {
+        session.stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+        });
+        source = audio.createMediaStreamSource(session.stream);
+      }
+      if (along !== session) return stopSession(session); // stopped meanwhile
+      const tap = new AudioWorkletNode(audio, 'tap');
+      const mute = audio.createGain();
+      mute.gain.value = 0; // the worklet must reach the output to run
+      source.connect(tap).connect(mute).connect(audio.destination);
+      session.nodes.push(source, tap, mute);
+
+      const analyzer = createAnalyzer(audio.sampleRate);
+      const follower = createFollower(playAlongEvents(score), { bpm: bpm() });
+      session.follower = follower;
+      let samples = 0, wall = performance.now();
+      tap.port.onmessage = (e) => {
+        samples += e.data.length;
+        wall = performance.now();
+        for (const f of analyzer.push(e.data)) follower.onFrame(f);
+      };
+      // Caret: where the follower thinks the player is, eased so it glides.
+      let shown = 0, lastDraw = performance.now();
+      seg = 0;
+      row = null;
+      const tick = () => {
+        const nowMs = performance.now();
+        const t = samples / audio.sampleRate + (nowMs - wall) / 1000;
+        const target = follower.beatAt(t);
+        const dt = Math.min(0.1, (nowMs - lastDraw) / 1000);
+        lastDraw = nowMs;
+        shown = Math.abs(target - shown) > 2 ? target : shown + (target - shown) * Math.min(1, dt * 10);
+        pos = shown;
+        draw(shown);
+        const st = follower.state;
+        ui.status.textContent = !st.started
+          ? 'Listening — start playing…'
+          : st.done
+            ? 'Done.'
+            : `Following ♩ ≈ ${Math.round(60 / st.spb)}`;
+        if (st.done && shown >= score.playedBeats - 0.01) return stopAlong(false);
+        session.frame = requestAnimationFrame(tick);
+      };
+      draw(0);
+      tick();
+      if (session.element) await session.element.play();
+    } catch (err) {
+      console.error(err);
+      stopAlong();
+      ui.status.textContent = `Microphone not available (${err.message})`;
+    }
+  }
+
+  function stopSession(s) {
+    cancelAnimationFrame(s.frame);
+    s.element?.pause();
+    s.stream?.getTracks().forEach((t) => t.stop());
+    for (const n of s.nodes) n.disconnect();
+  }
+
+  function stopAlong(clearStatus = true) {
+    if (!along) return;
+    stopSession(along);
+    along = null;
+    ui.along.textContent = '🎸 ▶ Play along';
+    if (clearStatus) ui.status.textContent = '';
+  }
+
   // Controls.
+  ui.along.addEventListener('click', () => (along ? stopAlong() : startAlong()));
   ui.play.addEventListener('click', () => (playing ? pause() : start(pos)));
   ui.tempo.addEventListener('change', () => playing && seek(beatNow()));
   ui.analysis.addEventListener('change', () => pagesEl.classList.toggle('show-analysis', ui.analysis.checked));
@@ -1468,7 +1583,7 @@ function createPlayer() {
   // Click a bar to play from there (from the clicked spot within the bar).
   pagesEl.addEventListener('click', (e) => {
     const pageEl = e.target.closest('.page');
-    if (!score || !pageEl) return;
+    if (!score || !pageEl || along) return; // play-along always follows from the start
     const pageNo = score.pages.findIndex((p) => p.pageEl === pageEl);
     const page = score.pages[pageNo];
     const r = pageEl.getBoundingClientRect();
@@ -1487,7 +1602,343 @@ function createPlayer() {
     seek(entry.start + (onsets.length ? onsets[onsets.length - 1] : 0));
   });
 
-  return { load, stop };
+  return {
+    load,
+    stop,
+    // For testing: the follower's state and the caret position while listening.
+    alongInfo: () => along && { caretBeat: pos, fileTime: along.element?.currentTime, state: along.follower?.state },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Play-along, part 1: listening
+//
+// Audio comes in as blocks of samples (microphone or a test file). Every HOP
+// samples (11.6 ms at 44.1 kHz) a 4096-sample window goes through an FFT:
+//   - flux: how much the spectrum rose since the last frame (in log
+//     magnitude) — note onsets show up as sharp peaks;
+//   - salience: for every MIDI pitch, how strongly it sounds, summing the
+//     first harmonics (a single FFT bin can't tell A2 from B♭2, but their
+//     overtones are far enough apart);
+//   - rms: loudness, to tell playing from silence.
+
+const LISTEN_N = 4096, LISTEN_HOP = 512;
+
+function fft(re, im) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      [re[i], re[j]] = [re[j], re[i]];
+      [im[i], im[j]] = [im[j], im[i]];
+    }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = (-2 * Math.PI) / len, wr = Math.cos(ang), wi = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let cr = 1, ci = 0;
+      for (let k = 0; k < len / 2; k++) {
+        const a = i + k, b = a + len / 2;
+        const tr = re[b] * cr - im[b] * ci, ti = re[b] * ci + im[b] * cr;
+        re[b] = re[a] - tr; im[b] = im[a] - ti;
+        re[a] += tr; im[a] += ti;
+        [cr, ci] = [cr * wr - ci * wi, cr * wi + ci * wr];
+      }
+    }
+  }
+}
+
+function createAnalyzer(sampleRate) {
+  const N = LISTEN_N, HOP = LISTEN_HOP;
+  const win = Float64Array.from({ length: N }, (_, i) => 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / N));
+  const ring = new Float32Array(N); // circular; `pos` is where the next sample goes
+  let pos = 0, fresh = 0, total = 0;
+  let prevLog = null;
+  const re = new Float64Array(N), im = new Float64Array(N);
+  // FFT bin -> MIDI pitch (nearest semitone), for bins from 60 Hz to 5 kHz.
+  const binMidi = new Int16Array(N / 2).fill(-1);
+  const lo = Math.ceil((60 * N) / sampleRate), hi = Math.floor((5000 * N) / sampleRate);
+  for (let k = lo; k <= hi; k++) binMidi[k] = Math.round(69 + 12 * Math.log2((k * sampleRate) / N / 440));
+  const HARM = [0, 12, 19, 24, 28, 31]; // semitones to harmonics 1..6
+  const frames = [];
+
+  function frame() {
+    for (let i = 0; i < N; i++) {
+      re[i] = ring[(pos + i) % N] * win[i]; // oldest sample first
+      im[i] = 0;
+    }
+    let energy = 0;
+    for (let i = N - HOP; i < N; i++) energy += ring[(pos + i) % N] ** 2;
+    fft(re, im);
+    const log = new Float32Array(N / 2);
+    const semis = new Float32Array(128);
+    let flux = 0;
+    for (let k = lo; k <= hi; k++) {
+      const mag = Math.hypot(re[k], im[k]);
+      log[k] = Math.log1p(100 * mag);
+      if (prevLog) flux += Math.max(0, log[k] - prevLog[k]);
+      const m = binMidi[k];
+      if (m >= 0 && m < 128 && mag > semis[m]) semis[m] = mag;
+    }
+    prevLog = log;
+    const sal = new Float32Array(128);
+    for (let m = 28; m < 100; m++) {
+      let s = 0;
+      for (let h = 0; h < HARM.length; h++) if (m + HARM[h] < 128) s += semis[m + HARM[h]] * 0.8 ** h;
+      sal[m] = s;
+    }
+    // Frame time: the center of the window.
+    frames.push({ t: (total - N / 2) / sampleRate, flux, rms: Math.sqrt(energy / HOP), sal });
+  }
+
+  // Feed samples; returns the frames completed by them.
+  function push(samples) {
+    frames.length = 0;
+    for (let i = 0; i < samples.length; i++) {
+      ring[pos] = samples[i];
+      pos = (pos + 1) % N;
+      total++;
+      if (++fresh === HOP) {
+        fresh = 0;
+        frame(); // from the start: the window is padded with silence, so a note at t = 0 still shows as an onset
+      }
+    }
+    return frames.slice();
+  }
+  return { push };
+}
+
+// ---------------------------------------------------------------------------
+// Play-along, part 2: following the score
+//
+// The piece is a list of events (notes starting together), with beat
+// positions in playing order. For every detected onset the follower looks at
+// the next few events not yet passed and scores each:
+//   pitch  — how much of the event's notes just started sounding (new
+//            salience right after the onset; octave slips count half);
+//   timing — how close the onset is to when the current tempo expects that
+//            event (a broad bell curve, wider for longer gaps);
+//   skip   — a small penalty per event jumped over (missed notes).
+// The best candidate is taken if its score is good enough; otherwise the
+// onset is ignored (noise, a wrong extra note). Nothing is ever undone, and
+// a wrong pitch or a sloppy timing only lowers the score, so the follower
+// keeps going. Tempo is the slope of a line fitted through the last matched
+// (time, beat) pairs. Between onsets the position runs on at that tempo;
+// when nothing is heard any more it stops at the next expected note.
+//
+// Returns { onFrame(frame), beatAt(time), state }.
+
+function playAlongEvents(score) {
+  const events = [];
+  for (const n of score.performance) {
+    const last = events[events.length - 1];
+    if (last && Math.abs(last.beat - n.onset) < 1e-6) {
+      if (!last.midis.includes(n.midi)) last.midis.push(n.midi);
+    } else events.push({ beat: n.onset, midis: [n.midi] });
+  }
+  return events;
+}
+
+function createFollower(events, { bpm = 100 } = {}) {
+  const st = {
+    idx: -1, // last matched event
+    anchorTime: 0, anchorBeat: 0, // last matched (time, beat)
+    spb: 60 / bpm, // seconds per beat
+    started: false, done: false,
+    matches: [], // [{ t, beat, event, score }]
+    onsets: [], // times of all detected onsets (for testing)
+    lastSound: -Infinity,
+  };
+  const hist = []; // recent frames
+  const fluxHist = [];
+  let lastOnset = -Infinity, frameNo = 0, silentRun = 3; // frames of silence so far (the start counts as silent)
+  const pending = []; // onsets waiting for their pitch to settle
+  const GATE = 0.004; // rms below this counts as silence
+
+  const expectedTime = (beat) => st.anchorTime + (beat - st.anchorBeat) * st.spb;
+
+  function pitchMatch(newSal, sal, midis) {
+    let max = 1e-9, maxNew = 1e-9;
+    for (let m = 28; m < 100; m++) {
+      max = Math.max(max, sal[m]);
+      maxNew = Math.max(maxNew, newSal[m]);
+    }
+    let sum = 0;
+    for (const m of midis) {
+      // Mostly new sound; a little credit for a note already ringing (a
+      // repeated note restruck may not stand out much).
+      const v = (k) => (k >= 0 && k < 128 ? Math.max(newSal[k] / maxNew, (0.35 * sal[k]) / max) : 0);
+      sum += Math.min(1, Math.max(v(m), 0.5 * v(m - 12), 0.5 * v(m + 12)) * 1.5);
+    }
+    return sum / midis.length;
+  }
+
+  // Tempo: the median of the slopes between pairs of the last matches (a
+  // wrong match or two barely moves it), allowed to change only ~15% per
+  // match and kept within half to double the starting tempo... and a bit.
+  const spb0 = st.spb;
+  function refitTempo() {
+    const pts = st.matches.slice(-10);
+    if (pts.length < 3) return;
+    const slopes = [];
+    for (let i = 0; i < pts.length; i++) {
+      for (let j = i + 1; j < pts.length; j++) {
+        const db = pts[j].beat - pts[i].beat;
+        if (db >= 0.5) slopes.push((pts[j].t - pts[i].t) / db);
+      }
+    }
+    if (!slopes.length) return;
+    slopes.sort((a, b) => a - b);
+    const median = slopes[slopes.length >> 1];
+    const limited = Math.min(st.spb * 1.15, Math.max(st.spb / 1.15, median));
+    st.spb = Math.min(spb0 * 2.5, Math.max(spb0 / 2.5, limited));
+  }
+
+  function decide(onset, newSal, sal) {
+    const t = onset.t;
+    if (!st.started) {
+      // The first clear onset starts the piece (whatever was played).
+      accept(t, 0, 1);
+      st.started = true;
+      return;
+    }
+    let best = null;
+    for (let j = st.idx + 1; j < Math.min(events.length, st.idx + 7); j++) {
+      const ev = events[j];
+      const gap = Math.max(0.25, ev.beat - st.anchorBeat);
+      const sigma = 0.3 * st.spb * Math.sqrt(gap) + 0.06;
+      const timing = Math.exp(-0.5 * ((t - expectedTime(ev.beat)) / sigma) ** 2);
+      const pitch = pitchMatch(newSal, sal, ev.midis);
+      // Jumping over events: free for ones that were clearly due already
+      // (missed notes), costly for ones not due yet (that would be running
+      // ahead of the player).
+      let early = 0;
+      for (let k = st.idx + 1; k < j; k++) if (t < expectedTime(events[k].beat) + 0.5 * st.spb) early++;
+      // Some pitch evidence is always needed (noise has none); jumping ahead
+      // needs clear evidence.
+      if (pitch < 0.25 || (early && pitch < 0.5)) continue;
+      const score = 0.55 * pitch + 0.45 * timing - 0.15 * early;
+      if (!best || score > best.score) best = { j, score };
+    }
+    // Or is it the current event again (a double onset: pick noise, a
+    // buzzing string, an echo)? Then the earlier onset was probably early:
+    // move the current event to this one instead of running ahead.
+    if (st.idx >= 0) {
+      const cur = events[st.idx];
+      const since = (t - st.anchorTime) / st.spb; // beats since the current event
+      const pitch = pitchMatch(newSal, sal, cur.midis);
+      const same = 0.55 * pitch + 0.45 * Math.exp(-0.5 * (since / 0.5) ** 2);
+      if (pitch >= 0.5 && since < 0.6 && (!best || same > best.score)) {
+        st.anchorTime = t;
+        st.matches[st.matches.length - 1].t = t;
+        refitTempo();
+        return;
+      }
+    }
+    if (best && best.score >= 0.35) accept(t, best.j, best.score);
+  }
+
+  function accept(t, j, score) {
+    st.idx = j;
+    st.anchorTime = t;
+    st.anchorBeat = events[j].beat;
+    st.matches.push({ t, beat: events[j].beat, event: j, score });
+    refitTempo();
+    if (j === events.length - 1) st.done = true;
+  }
+
+  function onFrame(f) {
+    frameNo++;
+    hist.push(f);
+    if (hist.length > 32) hist.shift();
+    if (f.rms > GATE) st.lastSound = f.t;
+
+    // Onset after silence: sound starting where there was none (the first
+    // note, or after a pause), where flux alone has no clear peak yet.
+    const fromSilence = silentRun >= 3 && f.rms > 2 * GATE;
+    silentRun = f.rms > GATE ? 0 : silentRun + 1;
+    if (fromSilence && f.t - lastOnset > 0.07) {
+      lastOnset = f.t;
+      const o = { t: f.t, frame: frameNo, flux: f.flux };
+      st.onsets.push(o);
+      pending.push(o);
+    }
+
+    // Onset: a local peak in flux well above its recent level (last ~0.6 s),
+    // and clearly above the floor that background noise keeps up all the
+    // time (1.25 x the median of the last ~2 s), while sounding.
+    fluxHist.push(f.flux);
+    if (fluxHist.length > 170) fluxHist.shift();
+    if (hist.length >= 3 && !fromSilence) {
+      const [a, b, c] = hist.slice(-3);
+      const recent = fluxHist.slice(-50);
+      const mean = recent.reduce((x, y) => x + y, 0) / recent.length;
+      const sd = Math.sqrt(recent.reduce((x, y) => x + (y - mean) ** 2, 0) / recent.length);
+      const floor = 1.25 * [...fluxHist].sort((x, y) => x - y)[fluxHist.length >> 1];
+      if (b.flux > a.flux && b.flux >= c.flux && b.flux > Math.max(mean + 1.5 * sd, floor) && b.rms > GATE && b.t - lastOnset > 0.07) {
+        lastOnset = b.t;
+        const o = { t: b.t, frame: frameNo - 1, flux: b.flux };
+        st.onsets.push(o);
+        pending.push(o);
+      }
+    }
+    // Judge an onset 6 frames (~70 ms) later, when its pitch has settled.
+    while (pending.length && frameNo - pending[0].frame >= 7) {
+      const o = pending.shift();
+      const i = hist.findIndex((h) => h.t >= o.t);
+      if (i < 0) continue;
+      const before = hist[Math.max(0, i - 2)].sal;
+      const after = new Float32Array(128);
+      const span = hist.slice(i + 2, i + 7);
+      for (const h of span) for (let m = 0; m < 128; m++) after[m] += h.sal[m] / span.length;
+      const newSal = after.map((v, m) => Math.max(0, v - before[m]));
+      // Tonality of what is new: a struck note adds a few strong pitches,
+      // noise adds a little everywhere.
+      let total = 0, top = [0, 0, 0];
+      for (let m = 28; m < 100; m++) {
+        total += newSal[m];
+        if (newSal[m] > top[2]) top = [...top, newSal[m]].sort((x, y) => y - x).slice(0, 3);
+      }
+      o.clarity = total > 0 ? (top[0] + top[1] + top[2]) / total : 0;
+      if (!st.done) decide(o, newSal, after);
+    }
+  }
+
+  // Where the player is now, in beats (for the caret).
+  function beatAt(t) {
+    if (!st.started) return 0;
+    let beat = st.anchorBeat + (t - st.anchorTime) / st.spb;
+    // Silence: wait at the next expected note rather than run on.
+    const next = events[st.idx + 1];
+    if (next && t - st.lastSound > 1) beat = Math.min(beat, next.beat);
+    return Math.max(0, beat);
+  }
+
+  return { onFrame, beatAt, state: st };
+}
+
+// Runs the whole follower on decoded audio, faster than real time (testing).
+// trace: the caret position (beat) the live display would show at each frame.
+function followOffline(score, audioBuffer, options) {
+  const events = playAlongEvents(score);
+  const follower = createFollower(events, options);
+  const analyzer = createAnalyzer(audioBuffer.sampleRate);
+  const chans = Array.from({ length: audioBuffer.numberOfChannels }, (_, c) => audioBuffer.getChannelData(c));
+  const trace = [];
+  const BLOCK = 128; // like the live audio blocks
+  for (let i = 0; i < chans[0].length; i += BLOCK) {
+    const n = Math.min(BLOCK, chans[0].length - i);
+    const mono = new Float32Array(n);
+    for (const ch of chans) for (let k = 0; k < n; k++) mono[k] += ch[i + k] / chans.length;
+    for (const f of analyzer.push(mono)) {
+      follower.onFrame(f);
+      const now = (i + n) / audioBuffer.sampleRate;
+      trace.push({ t: now, beat: follower.beatAt(now) });
+    }
+  }
+  return { events, follower, trace };
 }
 
 // Debug overlay: a box around every detected staff; for TAB staffs also the
