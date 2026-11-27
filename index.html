@@ -27,6 +27,13 @@
   #play, #playalong { min-width: 6.5em; padding: 4px 12px; border: 0; border-radius: 4px; background: #06c; color: #fff; font: inherit; cursor: pointer; white-space: nowrap; }
   #playalong { background: #0a7d3a; }
   #listen-status { color: #0a7d3a; font-size: .9em; white-space: nowrap; }
+  /* Voice control: a toggle, its status, and the band over the current tab line. */
+  #voice { display: inline-flex; align-items: center; gap: 4px; padding: 4px 12px; border: 1px solid #6a3fb5; border-radius: 4px; background: #fff; color: #6a3fb5; font: inherit; cursor: pointer; white-space: nowrap; }
+  #voice.on { background: #6a3fb5; color: #fff; }
+  #voice-status { color: #6a3fb5; font-size: .9em; white-space: nowrap; }
+  #voice-status.listening::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: #d0103a; vertical-align: 1px; animation: voice-pulse 1.2s ease-in-out infinite; }
+  @keyframes voice-pulse { 50% { opacity: .25; } }
+  .voice-row { position: absolute; pointer-events: none; border-radius: 6px; background: rgba(106, 63, 181, .08); outline: 2px solid rgba(106, 63, 181, .55); box-shadow: inset 4px 0 0 rgba(106, 63, 181, .8); }
   #tempo { width: 4em; font: inherit; }
   .check { color: #666; font-size: .9em; }
   .page { position: relative; margin: 16px auto; max-width: 100%; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.3); cursor: pointer; }
@@ -51,6 +58,8 @@
         <button id="play" type="button">▶ Play</button>
         <button id="playalong" type="button" title="Listen to your guitar and follow along">🎸 ▶ Play along</button>
         <span id="listen-status"></span>
+        <button id="voice" type="button" aria-pressed="false" title="Voice control: say “next” / “previous” (or use ↑ ↓) to step through the tab lines"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 15a3.5 3.5 0 0 0 3.5-3.5v-6a3.5 3.5 0 0 0-7 0v6A3.5 3.5 0 0 0 12 15zm6-3.5a1 1 0 1 0-2 0 4 4 0 0 1-8 0 1 1 0 1 0-2 0 6 6 0 0 0 5 5.91V20H8.5a1 1 0 1 0 0 2h7a1 1 0 1 0 0-2H13v-2.59a6 6 0 0 0 5-5.91z"/></svg> Voice</button>
+        <span id="voice-status" hidden></span>
         <label>♩ = <input id="tempo" type="number" min="20" max="300" step="5" value="100"></label>
         <label class="check"><input id="analysis" type="checkbox"> analysis</label>
       </span>
@@ -62,5 +71,6 @@
 <div id="pages"></div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script src="app.js"></script>
+<script src="voice.js"></script>
 </body>
 </html>

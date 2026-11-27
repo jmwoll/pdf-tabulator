@@ -87,6 +87,7 @@ async function loadPdf(file) {
     link.hidden = false;
   }
   player?.load(lastScore);
+  window.dispatchEvent(new CustomEvent('scoreloaded', { detail: lastScore }));
 }
 
 let lastScore = null; // the analysis of the most recently loaded PDF
