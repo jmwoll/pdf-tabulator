@@ -1570,17 +1570,13 @@ function createPlayer() {
           }
         }
       };
-      // Caret: where the follower thinks the player is, eased so it glides.
-      let shown = 0, lastDraw = performance.now();
+      // Caret: where the follower thinks the player is (it glides by itself).
+      let shown = 0;
       seg = 0;
       row = null;
       const tick = () => {
-        const nowMs = performance.now();
-        const t = samples / audio.sampleRate + (nowMs - wall) / 1000;
-        const target = follower.beatAt(t);
-        const dt = Math.min(0.1, (nowMs - lastDraw) / 1000);
-        lastDraw = nowMs;
-        shown = Math.abs(target - shown) > 2 ? target : shown + (target - shown) * Math.min(1, dt * 10);
+        const t = samples / audio.sampleRate + (performance.now() - wall) / 1000;
+        shown = follower.beatAt(t);
         pos = shown;
         draw(shown);
         const st = follower.state;
@@ -1886,6 +1882,15 @@ function createFollower(events, { bpm = 100, tune = {} } = {}) {
   // 100), and the set tempo is the player's word on how fast they'll go.
   const spb0 = st.spb;
   const { TEMPO_RANGE = 0.2 } = tune;
+  // Position choice (decide): cost per beat of ending behind the current
+  // position, and per beat beyond AHEAD_FREE past where the tempo puts the
+  // player. Caret (beatAt): catch-up speed (x tempo) grows by CATCH per beat
+  // behind, up to CATCH_MAX; ahead by WAIT beats it stops; it goes back only
+  // after being over BACK_AFTER_BEATS ahead for BACK_AFTER_S seconds.
+  const {
+    BACK = 0.3, AHEAD = 0.2, AHEAD_FREE = 2,
+    CATCH = 2, CATCH_MAX = 3, WAIT = 0.5, BACK_AFTER_BEATS = 2, BACK_AFTER_S = 1.5,
+  } = tune;
   function tempoOf(node) {
     const pts = [];
     for (let k = node; k && pts.length < 12; k = k.prev) pts.push(k);
@@ -1906,11 +1911,22 @@ function createFollower(events, { bpm = 100, tune = {} } = {}) {
     if (onset.t < 0.25) return; // opening the microphone can pop
     let bestRow = null, bestJ = 0, bestVal = -Infinity;
     const fit = pitchFit(newSal, sal);
+    // Players move forward, steadily. Once following, an alignment that ends
+    // behind the current position, or far beyond where the tempo says the
+    // player can be by now, has to win by a margin that grows with the
+    // distance; otherwise the position stays where it is.
+    const expected = st.started ? targetAt(onset.t) : 0;
+    const moveCost = (beat) =>
+      !st.started ? 0
+      : beat < st.anchorBeat ? BACK * (st.anchorBeat - beat)
+      : beat > expected + AHEAD_FREE ? AHEAD * (beat - expected - AHEAD_FREE)
+      : 0;
     for (const row of rows) {
       step(row, onset, fit);
       const bonus = row.shift === 0 ? SHIFT0_BONUS : 0;
       for (let j = 0; j <= M; j++) {
-        if (row.score[j] + bonus > bestVal) { bestVal = row.score[j] + bonus; bestRow = row; bestJ = j; }
+        const v = row.score[j] + bonus - (row.last[j] ? moveCost(row.last[j].beat) : 0);
+        if (v > bestVal) { bestVal = v; bestRow = row; bestJ = j; }
       }
     }
     const node = bestRow.last[bestJ];
@@ -1990,8 +2006,9 @@ function createFollower(events, { bpm = 100, tune = {} } = {}) {
     }
   }
 
-  // Where the player is now, in beats (for the caret).
-  function beatAt(t) {
+  // Where the alignment says the player is now, in beats. It can jump when
+  // the alignment changes its mind; beatAt() smooths it for display.
+  function targetAt(t) {
     if (!st.started) return 0;
     let beat = st.anchorBeat + (t - st.anchorTime) / st.spb;
     // Don't run far past the next note before it is heard: wait about there
@@ -2007,7 +2024,34 @@ function createFollower(events, { bpm = 100, tune = {} } = {}) {
     return Math.max(0, beat);
   }
 
-  return { onFrame, beatAt, state: st };
+  // The caret (beats, in playing order, so repeats still move forward). It
+  // glides: behind the target it speeds up, by more the further behind, but
+  // never beyond CATCH_MAX x the tempo; ahead of it, it slows down and stops
+  // to wait for the player. It only goes back when the target has stayed well
+  // behind for a while (the caret had run ahead on a wrong guess), and then
+  // glides back too. Call with rising t (each display frame).
+  const cur = { beat: 0, t: null, behindSince: null };
+  function beatAt(t) {
+    const target = targetAt(t);
+    const dt = cur.t === null ? 0 : Math.min(0.1, Math.max(0, t - cur.t));
+    cur.t = t;
+    if (!st.started) return (cur.beat = 0);
+    const v = 1 / st.spb; // beats per second
+    const gap = target - cur.beat;
+    if (gap >= 0) {
+      cur.behindSince = null;
+      cur.beat += Math.min(gap, v * Math.min(CATCH_MAX, 1 + CATCH * gap) * dt);
+    } else if (gap > -BACK_AFTER_BEATS) {
+      cur.behindSince = null;
+      cur.beat += v * Math.max(0, 1 + gap / WAIT) * dt; // ahead: slow down, then wait
+    } else {
+      cur.behindSince ??= t;
+      if (t - cur.behindSince > BACK_AFTER_S) cur.beat = Math.max(target, cur.beat - v * CATCH_MAX * dt);
+    }
+    return cur.beat;
+  }
+
+  return { onFrame, beatAt, targetAt, state: st };
 }
 
 // Runs the whole follower on decoded audio, faster than real time (testing).
