@@ -121,6 +121,10 @@ function analyzeStaffs(ink, staffs) {
     }
     Object.assign(s, detectBars(ink, s));
     Object.assign(s, detectFrets(ink, s));
+    // A short last "bar" without any fret numbers only holds a courtesy time
+    // signature printed after the row's final bar line.
+    const last = s.bars[s.bars.length - 1];
+    if (s.bars.length > 1 && last.x1 - last.x0 < 4 * s.spacing && !s.notes.some((n) => n.x > last.x0 && n.x < last.x1)) s.bars.pop();
     for (const n of s.notes) n.midi = OPEN_STRINGS[n.string - 1] + n.fret;
     if (notation && s.lines[0] - notation.lines[4] < 12 * s.spacing) {
       s.notation = notation;
@@ -289,10 +293,13 @@ function detectBars({ w, dark }, staff) {
     barlines.push({ x0: staff.x1, x1: staff.x1, double: false });
   }
 
-  // 4. Repeat signs: a double bar line with two dots beside it, one above and
-  //    one below the middle of the staff. Dots on the right start a repeat,
-  //    on the left end one. Dots may sit on a string line, so on line rows a
-  //    pixel counts only where ink continues above and below the line.
+  // 4. Repeat signs: a double bar line with two dots beside it, one above the
+  //    other near the middle of the staff. Dots on the right start a repeat,
+  //    on the left end one. Engravers centre the pair either on the staff's
+  //    middle or on the string nearest to it (e.g. the 3rd), so the pair's
+  //    centre may be up to half a string spacing off the middle. Dots may sit
+  //    on a string line, so on line rows a pixel counts only where ink
+  //    continues above and below the line.
   const onLine = (y) => staff.lines.some((l) => Math.abs(y - l) <= 2);
   const inkAt = (x, y) => {
     if (!onLine(y)) return dark[y * w + x];
@@ -306,7 +313,9 @@ function detectBars({ w, dark }, staff) {
     const dots = findBlobs(inkAt, Math.round(xa), Math.round(staff.lines[1]), Math.round(xb), Math.round(staff.lines[4])).filter(
       (b) => b.w >= 0.15 * sp && b.w <= 0.5 * sp && b.h >= 0.15 * sp && b.h <= 0.5 * sp && b.fill >= 0.6,
     );
-    return dots.some((a) => dots.some((c) => c.y > a.y + 0.5 * sp && Math.abs(c.x - a.x) <= 0.2 * sp && Math.abs((a.y + c.y) / 2 - mid) <= 0.3 * sp));
+    return dots.some((a) =>
+      dots.some((c) => c.y > a.y + 0.7 * sp && c.y < a.y + 2.3 * sp && Math.abs(c.x - a.x) <= 0.2 * sp && Math.abs((a.y + c.y) / 2 - mid) <= 0.6 * sp),
+    );
   };
   for (const b of barlines) {
     b.repeatStart = b.double && dotsBeside(b.x1 + 2, b.x1 + 0.8 * sp);
@@ -1763,10 +1772,11 @@ function createAnalyzer(sampleRate) {
 //   missed — an event without an onset (a note left out): a bigger cost.
 // The player's position is the event the best alignment ends on. Because the
 // whole history counts, one wrong or extra note can't throw it off, and after
-// a stretch of confusion the music itself pulls it back. Timing plays no part
-// in the alignment (a player may slow down, rush, or wait), only in the
-// tempo: the slope through the last matched (time, beat) pairs of the best
-// alignment. Between onsets the caret runs on at that tempo; when nothing is
+// a stretch of confusion the music itself pulls it back. Timing plays only a
+// small part in the alignment (a player may slow down, rush, or wait): a
+// match that would mean playing far faster than the tempo pays extra (see
+// rush()). The tempo is the slope through the last matched (time, beat)
+// pairs of the best alignment. Between onsets the caret runs on at that tempo; when nothing is
 // heard any more it stops at the next expected note.
 //
 // The guitar may sound lower or higher than written (E♭ tuning, D tuning, a
@@ -1786,7 +1796,7 @@ function playAlongEvents(score) {
   return events;
 }
 
-function createFollower(events, { bpm = 100 } = {}) {
+function createFollower(events, { bpm = 100, tune = {} } = {}) {
   const st = {
     idx: -1, // the event the player is at
     anchorTime: 0, anchorBeat: 0, // its (time, beat)
@@ -1835,6 +1845,21 @@ function createFollower(events, { bpm = 100 } = {}) {
     return { shift, score, last };
   });
 
+  // Pitches alone can't tell apart passages that repeat with small changes
+  // (Gymnopédie: bars 12-15 are bars 4-7), and skipping ahead through them
+  // can score a little better than staying. Timing can tell: a match that
+  // means the player got from the previous match to this one much faster
+  // than their tempo (over 2.2x, e.g. a 3-beat chord left after 0.3 s) pays
+  // for every beat they would have rushed. Slower is free: players pause and
+  // hesitate. (tune: overrides for test/take_bench.js sweeps.)
+  const { FAST = 2.2, SLACK = 0.15, RUSH = 2 } = tune;
+  function rush(prev, t, beat) {
+    if (!prev) return 0;
+    const minDt = ((beat - prev.beat) * st.spb) / FAST - SLACK;
+    const dt = t - prev.t;
+    return dt < minDt ? (RUSH * (minDt - dt)) / st.spb : 0;
+  }
+
   function step(row, o, fit) {
     const { score, last, shift } = row;
     const prevScore = Float64Array.from(score), prevLast = last.slice();
@@ -1842,10 +1867,10 @@ function createFollower(events, { bpm = 100 } = {}) {
     for (let j = 1; j <= M; j++) {
       const p = pitchMatch(fit, events[j - 1].midis, shift);
       let best = prevScore[j] - EXTRA, from = prevLast[j];
-      const viaMatch = prevScore[j - 1] + p - MATCH;
+      const prev = prevLast[j - 1];
+      const viaMatch = prevScore[j - 1] + p - MATCH - rush(prev, o.t, events[j - 1].beat);
       if (viaMatch > best) {
         best = viaMatch;
-        const prev = prevLast[j - 1];
         from = { t: o.t, beat: events[j - 1].beat, event: j - 1, score: p, prev, n: (prev?.n || 0) + 1 };
       }
       const viaMiss = score[j - 1] - MISSED;
@@ -1856,9 +1881,11 @@ function createFollower(events, { bpm = 100 } = {}) {
   }
 
   // Tempo: the median of the slopes between pairs of the last matches (a
-  // wrong match or two barely moves it), kept within a range around the
-  // starting tempo.
+  // wrong match or two barely moves it), kept within ±20% of the tempo the
+  // player set: a few wrong matches can make the slopes swing wildly (♩ 50 to
+  // 100), and the set tempo is the player's word on how fast they'll go.
   const spb0 = st.spb;
+  const { TEMPO_RANGE = 0.2 } = tune;
   function tempoOf(node) {
     const pts = [];
     for (let k = node; k && pts.length < 12; k = k.prev) pts.push(k);
@@ -1872,7 +1899,7 @@ function createFollower(events, { bpm = 100 } = {}) {
     }
     if (!slopes.length) return null;
     slopes.sort((a, b) => a - b);
-    return Math.min(spb0 * 2.5, Math.max(spb0 / 2.5, slopes[slopes.length >> 1]));
+    return Math.min(spb0 / (1 - TEMPO_RANGE), Math.max(spb0 / (1 + TEMPO_RANGE), slopes[slopes.length >> 1]));
   }
 
   function decide(onset, newSal, sal) {
