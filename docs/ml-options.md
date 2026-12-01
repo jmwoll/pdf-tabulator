@@ -188,6 +188,27 @@ What it showed:
   the next gains are in finding glyphs (detection), not in reading them.
 - Rhythm/duration on the library are often far below the repository's (down to 13–24 %).
 
+### Fix: fret numbers that sit off the middle of the line
+
+The candidate finder looked for each glyph in a band of ±½ string spacing around its line and
+dropped anything spilling out of it. Guitar Pro exports (and some older PDFs) draw digits a
+little above the middle, and digits on neighbouring strings can poke into the band, so whole
+pieces were dropped. Now a glyph that spills out is re-measured as connected ink between the
+neighbouring lines: the blobs that cross its own line are the glyph, blobs that don't belong to
+another string. It is accepted if it is no taller than a string spacing, doesn't reach a
+neighbouring line and is centred within 0.3 spacings of its line (`glyphAroundLine` in `app.js`).
+
+| Reference notes found | Before | After |
+|---|---|---|
+| Repository | 2524 (90 %) | 2624 (94 %) |
+| Local library | 9214 (58 %) | 11289 (71 %) |
+
+The three pieces that gave nothing now give 54–55 % recall; on the repository, the biggest jump
+is a TablEdit PDF going from 69 to 100 % recall; the LilyPond examples are unchanged. Rhythm and
+duration dip on that same PDF (more notes for the timing step to place) — timing is the next
+weak spot. The notation cross-check doesn't know about capos yet, so on capo pieces it reports
+most frets as mismatches.
+
 Generator lessons: glissandos must be made breakable or LilyPond can't break lines; many
 system fonts at LilyPond's default size draw digits as tall as the string gap, so sizes are
 kept at −1 or below; Pango font names take `"Tahoma Bold"`, not `"Tahoma, Bold"`; Helvetica

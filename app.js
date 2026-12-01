@@ -487,8 +487,24 @@ function detectFrets({ w, dark }, staff) {
         }
         if (ink(x, yTop - 1) || ink(x, yBot + 1)) outside = true;
       }
-      const h = bottom - top + 1, wd = r.x1 - r.x0 + 1;
-      const box = { x0: r.x0, y0: top, w: wd, h };
+      let h = bottom - top + 1, wd = r.x1 - r.x0 + 1;
+      let box = { x0: r.x0, y0: top, w: wd, h };
+      // Some engravers (e.g. Guitar Pro exports) draw fret numbers a little
+      // above or below the middle of the line, so the glyph spills out of the
+      // band. Then look at it as connected ink between the neighbouring
+      // lines: the blobs that cross this line are the glyph; blobs that don't
+      // (the edge of a digit on the next string) are someone else's. It is a
+      // digit if it still sits around the line and is no taller than a string
+      // spacing; the TAB clef and other tall marks stay rejected.
+      if (outside) {
+        const glyph = glyphAroundLine(digitInk, lineRow, staff, i, r.x0, r.x1);
+        if (glyph) {
+          ({ x0: box.x0, y0: box.y0, w: box.w, h: box.h } = glyph);
+          h = box.h;
+          wd = box.w;
+          outside = false;
+        }
+      }
       // The net also reads the small digits of grace notes, so it gets lower glyphs.
       const minH = (digitNet || digitSamples ? 0.3 : 0.5) * sp;
       const reason = outside ? 'taller than a digit' : h < minH ? 'too low' : wd > sp ? 'too wide' : null;
@@ -531,6 +547,65 @@ function detectFrets({ w, dark }, staff) {
   });
   notes.sort((a, b) => a.x - b.x || a.string - b.string);
   return { notes, rejected };
+}
+
+// The glyph on string i (0-based) within the columns x0..x1, for a run whose
+// ink spills out of the band around the line: connected blobs of digit ink
+// (4-connected) between the neighbouring lines, keeping the blobs that cross
+// this line. Returns its box, or null if it doesn't look like one fret
+// number: reaching the neighbouring lines, taller than a string spacing, or
+// centred too far from the line.
+function glyphAroundLine(digitInk, lineRow, staff, i, x0, x1) {
+  const sp = staff.spacing, L = staff.lines[i];
+  // Rows strictly between the neighbouring lines (outer strings: one spacing out).
+  const lim = (y, dir) => {
+    while (lineRow.has(y)) y += dir;
+    return y;
+  };
+  const yA = i > 0 ? lim(Math.round(staff.lines[i - 1]), 1) : Math.round(L - sp);
+  const yB = i < 5 ? lim(Math.round(staff.lines[i + 1]), -1) : Math.round(L + sp);
+  // This line's own rows: digit ink there means the blob crosses the line.
+  const own = (y) => lineRow.has(y) && Math.abs(y - L) < sp / 2;
+  const at = (x, y) => (lineRow.has(y) && !own(y) ? false : digitInk(x, y));
+  const W = x1 - x0 + 1, H = yB - yA + 1;
+  if (W <= 0 || H <= 0) return null;
+  const seen = new Uint8Array(W * H);
+  let gx0 = Infinity, gy0 = Infinity, gx1 = -Infinity, gy1 = -Infinity, found = false;
+  for (let s = 0; s < W * H; s++) {
+    const sx = s % W, sy = (s / W) | 0;
+    if (seen[s] || !at(sx + x0, sy + yA)) continue;
+    let bx0 = sx, bx1 = sx, by0 = sy, by1 = sy, crosses = false;
+    const stack = [s];
+    seen[s] = 1;
+    while (stack.length) {
+      const j = stack.pop();
+      const x = j % W, y = (j / W) | 0;
+      bx0 = Math.min(bx0, x); bx1 = Math.max(bx1, x);
+      by0 = Math.min(by0, y); by1 = Math.max(by1, y);
+      if (own(y + yA) || (y + yA < L && y + yA + 1 > L)) crosses = true;
+      for (const [nx, ny] of [[x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1]]) {
+        if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+        const k = ny * W + nx;
+        if (!seen[k] && at(nx + x0, ny + yA)) {
+          seen[k] = 1;
+          stack.push(k);
+        }
+      }
+    }
+    // A blob that doesn't touch this line's rows still crosses it if it
+    // spans the line's position (a whited-out line under the digit).
+    if (!crosses && by0 + yA < L && by1 + yA > L) crosses = true;
+    if (!crosses) continue;
+    found = true;
+    gx0 = Math.min(gx0, bx0 + x0); gx1 = Math.max(gx1, bx1 + x0);
+    gy0 = Math.min(gy0, by0 + yA); gy1 = Math.max(gy1, by1 + yA);
+  }
+  if (!found) return null;
+  const h = gy1 - gy0 + 1;
+  if (gy0 <= yA || gy1 >= yB) return null; // runs into a neighbouring line
+  if (h > 0.95 * sp) return null;
+  if (Math.abs((gy0 + gy1) / 2 - L) > 0.3 * sp) return null;
+  return { x0: gx0, y0: gy0, w: gx1 - gx0 + 1, h };
 }
 
 // Scale the box to a gw x gh grid of ink coverage (0..1), sampling 3x3
