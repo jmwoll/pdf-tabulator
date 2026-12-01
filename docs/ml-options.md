@@ -400,3 +400,56 @@ The three alternate-tuning pieces gain 13–21 points recall and 6–20 points r
 loses 2 points recall, one loses durations. Still open in step 2: per-bar consistency of the
 voices with the bar length (that belongs with tuplets, the main rhythm gap), playability checks,
 and reading "Capo N" / tuning text for the absolute pitch.
+
+## Further deep-learning options (after steps 1 and 2)
+
+State after the steps above: notes found 94 % (repository), 76 % (local library), 86 % (PDMX held
+out); rhythm right 74 %, 71 %, 63 %. Fret digits are solved. What's left: bars whose voices don't
+add up (19–42 % of bars: tuplets not read, beams from pixels, a guessed voice split), tab-only rows
+timed from spacing alone (39 % of PDMX bars), and the ~20–30 % of real-world PDFs with neither a
+text layer nor a usable music font (scans, LilyPond, printed web tabs), which rely on the pixel
+rules.
+
+Options, by expected gain:
+
+1. **Rhythm model trained on symbolic data.** A small sequence model (< 1 M parameters, plain JS
+   or ONNX) per bar: input what the pipeline sees (event positions, head kinds, stems, beam
+   counts, rests, fret positions), output each note's duration, onset and voice. Trained on PDMX
+   MusicXML (up to 254K public-domain scores — rhythm is rhythm, guitar or not) by simulating the
+   pipeline's view with realistic noise (missed beams, missing rests, jittered spacing); then
+   fine-tuned on real pipeline output from PDMX tab PDFs, where text fret positions line up
+   exactly with MusicXML notes. Replaces the hand-written voice split and "estimated" logic;
+   handles tuplets and tab-only rows (learning how MuseScore / Guitar Pro space notes by
+   duration). No images or labelling needed.
+2. **Learned music prior for the consistency layer.** A model of plausible guitar note sequences
+   (fret, string, pitch, duration) trained on PDMX that scores alternative readings: misread
+   frets, tuning offset, voice assignment, rhythm choices. Can be the same model as 1.
+3. **Raster symbol and layout detector** for PDFs without a readable font. Pretrain on
+   [DeepScoresV2](https://zenodo.org/record/4012193) (135 symbol classes, pretrained baselines;
+   CC BY 4.0 per the ZHAW record — confirm on Zenodo), fine-tune on PDMX pages rendered to images
+   and labelled from their own vector layer (font glyphs and paths) plus LilyPond renders. A
+   staff/system detector next to it replaces the rule-based staff finder, which fails on unusual
+   layouts and scans. Quick start: oemer's notation segmentation nets (check the licence).
+4. **End-to-end system reader as a second opinion.** A Sheet-Music-Transformer-style model (one
+   tab system image → token sequence) fine-tuned on PDMX system crops ↔ MusicXML. Not the main
+   reader (no positions), but bars where it disagrees with the pipeline get flagged or decided by
+   vote. ~20–40 M parameters, WebGPU. Full-page models such as LEGATO exist, but no open weights
+   were confirmed.
+5. **Play-along: learned note detection from the microphone.** The listener uses hand-tuned
+   spectral features today. [Basic Pitch](https://github.com/spotify/basic-pitch) (Apache-2.0,
+   TypeScript package and ONNX export) gives per-pitch onset probabilities that cope with chords;
+   the follower can use them directly against the expected notes instead of fixed thresholds.
+   Later a guitar-specific model (trained on public guitar audio + tab data such as GOAT).
+   `test/playalong_bench.js` and the recorded takes measure the gain.
+6. **Training tactics for all of the above.** Self-training where the vector layer and the pixel
+   reader agree (more PDMX, Mutopia's public-domain LilyPond sources, public-domain scans);
+   scan/photo degradation of renders for robustness; opt-in "fix this note" corrections in the
+   app as labelled data, with the most uncertain bars asked first; calibrated confidence, so the
+   app can mark uncertain notes and the consistency layer can weigh them. The local library stays
+   validation-only.
+7. **Low value now:** more digit-net work (solved); general vision-language models in the browser
+   (large, slow, no positions); a large model as offline labeller only if hand labels become the
+   bottleneck, and only on public-domain material.
+
+Suggested order: 1, then 2 folded into it as the learned consistency layer, then 3 for font-less
+PDFs; 5 in parallel (it only touches the play-along code); 4 only if 1–3 stop improving.
