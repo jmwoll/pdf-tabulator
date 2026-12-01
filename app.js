@@ -30,6 +30,7 @@ window.addEventListener('drop', (e) => {
 });
 
 async function loadPdf(file) {
+  await digitNetReady;
   player?.stop();
   pagesEl.textContent = '';
   let pdf;
@@ -488,14 +489,17 @@ function detectFrets({ w, dark }, staff) {
       }
       const h = bottom - top + 1, wd = r.x1 - r.x0 + 1;
       const box = { x0: r.x0, y0: top, w: wd, h };
-      const reason = outside ? 'taller than a digit' : h < 0.5 * sp ? 'too low' : wd > sp ? 'too wide' : null;
+      // The net also reads the small digits of grace notes, so it gets lower glyphs.
+      const minH = (digitNet || digitSamples ? 0.3 : 0.5) * sp;
+      const reason = outside ? 'taller than a digit' : h < minH ? 'too low' : wd > sp ? 'too wide' : null;
       if (reason) {
         rejected.push({ string: i + 1, box, reason });
         continue;
       }
 
       // 3. Recognize.
-      const best = matchDigit(sampleGrid(digitInk, box), wd / h, h);
+      if (digitSamples) digitSamples.push({ staff, string: i + 1, box, ink: digitInk });
+      const best = digitNet ? netDigit(digitInput(digitInk, box, sp)) : matchDigit(sampleGrid(digitInk, box), wd / h, h);
       if (best.score <= MAX_SCORE) digits.push({ ...box, digit: best.digit, score: best.score, alts: best.alts });
       else rejected.push({ string: i + 1, box, reason: `no digit (best ${best.digit}, ${best.score.toFixed(2)})` });
     }
@@ -529,24 +533,124 @@ function detectFrets({ w, dark }, staff) {
   return { notes, rejected };
 }
 
-// Scale the box to a GRID_W x GRID_H grid of ink coverage (0..1), sampling
-// 3x3 points per cell.
-function sampleGrid(isInk, box) {
-  const g = new Float32Array(GRID_W * GRID_H);
-  for (let r = 0; r < GRID_H; r++) {
-    for (let c = 0; c < GRID_W; c++) {
+// Scale the box to a gw x gh grid of ink coverage (0..1), sampling 3x3
+// points per cell.
+function sampleGrid(isInk, box, gw = GRID_W, gh = GRID_H) {
+  const g = new Float32Array(gw * gh);
+  for (let r = 0; r < gh; r++) {
+    for (let c = 0; c < gw; c++) {
       let n = 0;
       for (let sy = 0; sy < 3; sy++) {
         for (let sx = 0; sx < 3; sx++) {
-          const x = Math.floor(box.x0 + ((c + (sx + 0.5) / 3) / GRID_W) * box.w);
-          const y = Math.floor(box.y0 + ((r + (sy + 0.5) / 3) / GRID_H) * box.h);
+          const x = Math.floor(box.x0 + ((c + (sx + 0.5) / 3) / gw) * box.w);
+          const y = Math.floor(box.y0 + ((r + (sy + 0.5) / 3) / gh) * box.h);
           n += isInk(x, y) ? 1 : 0;
         }
       }
-      g[r * GRID_W + c] = n / 9;
+      g[r * gw + c] = n / 9;
     }
   }
   return g;
+}
+
+// ---------------------------------------------------------------------------
+// Digit net: a small CNN that reads one glyph candidate, as an alternative to
+// the template matching above. Trained on generated LilyPond pages (see
+// ml/README.md); the weights live in ml/model/digit-net.json and are loaded
+// at startup. Without that file, or with ?digits=templates in the page URL,
+// the templates are used.
+//
+// Input: the glyph box as a NET_W x NET_H coverage grid (like the templates,
+// so it doesn't depend on pixel size) plus its width and height in staff
+// spacings and its aspect ratio, which the grid loses. Output: probabilities
+// for the digits 0-9 and for "not a digit" (class 10).
+
+const NET_W = 12, NET_H = 16;
+let digitNet = null; // { layers } once loaded
+let digitSamples = null; // when an array, every recognized candidate is recorded (training data)
+
+const digitNetReady = (async () => {
+  if (new URLSearchParams(location.search).get('digits') === 'templates') return;
+  try {
+    const url = new URL('ml/model/digit-net.json', document.currentScript?.src || location.href);
+    const r = await fetch(url);
+    if (!r.ok) return;
+    const json = await r.json();
+    const f32 = (b64) => new Float32Array(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)).buffer);
+    digitNet = { layers: json.layers.map((l) => ({ ...l, w: f32(l.w), b: f32(l.b) })) };
+    console.log('digit net loaded');
+  } catch (e) {
+    console.warn('digit net not loaded, using templates:', e);
+  }
+})();
+
+function digitInput(isInk, box, sp) {
+  const grid = sampleGrid(isInk, box, NET_W, NET_H);
+  return { grid, extra: Float32Array.of(box.w / sp, box.h / sp, Math.log(box.w / box.h)) };
+}
+
+// Forward pass. Layers (as exported from TensorFlow.js, NHWC order):
+//   conv: 3x3, same padding, ReLU, then 2x2 max pooling; w [3][3][inC][outC]
+//   dense: w [in][out], ReLU except on the last layer (softmax)
+// The extra features join after the convolutions are flattened.
+function runDigitNet({ grid, extra }) {
+  let H = NET_H, W = NET_W, C = 1, x = grid;
+  for (const L of digitNet.layers) {
+    if (L.type === 'conv') {
+      const O = L.out, y = new Float32Array(H * W * O);
+      for (let i = 0; i < H; i++) for (let j = 0; j < W; j++) for (let o = 0; o < O; o++) {
+        let s = L.b[o];
+        for (let di = -1; di <= 1; di++) {
+          const ii = i + di;
+          if (ii < 0 || ii >= H) continue;
+          for (let dj = -1; dj <= 1; dj++) {
+            const jj = j + dj;
+            if (jj < 0 || jj >= W) continue;
+            const xo = (ii * W + jj) * C, wo = ((di + 1) * 3 + dj + 1) * C * O + o;
+            for (let c = 0; c < C; c++) s += x[xo + c] * L.w[wo + c * O];
+          }
+        }
+        y[(i * W + j) * O + o] = s > 0 ? s : 0;
+      }
+      const H2 = H >> 1, W2 = W >> 1, p = new Float32Array(H2 * W2 * O);
+      for (let i = 0; i < H2; i++) for (let j = 0; j < W2; j++) for (let o = 0; o < O; o++) {
+        const at = (a, b) => y[((2 * i + a) * W + 2 * j + b) * O + o];
+        p[(i * W2 + j) * O + o] = Math.max(at(0, 0), at(0, 1), at(1, 0), at(1, 1));
+      }
+      x = p; H = H2; W = W2; C = O;
+    } else {
+      if (L.concatExtra) {
+        const z = new Float32Array(x.length + extra.length);
+        z.set(x);
+        z.set(extra, x.length);
+        x = z;
+      }
+      const O = L.out, In = x.length, y = new Float32Array(O);
+      for (let o = 0; o < O; o++) {
+        let s = L.b[o];
+        for (let k = 0; k < In; k++) s += x[k] * L.w[k * O + o];
+        y[o] = s;
+      }
+      if (L.last) {
+        const m = Math.max(...y);
+        let sum = 0;
+        for (let o = 0; o < O; o++) sum += (y[o] = Math.exp(y[o] - m));
+        for (let o = 0; o < O; o++) y[o] /= sum;
+      } else for (let o = 0; o < O; o++) if (y[o] < 0) y[o] = 0;
+      x = y;
+    }
+  }
+  return x;
+}
+
+// Same shape of answer as matchDigit: a score where lower is better and
+// MAX_SCORE is the cut-off (here: probability 0.5), plus the alternatives.
+// "Not a digit" wins by giving the best digit a score above the cut-off.
+function netDigit(input) {
+  const p = runDigitNet(input);
+  const toScore = (q) => ((1 - q) * MAX_SCORE) / 0.5;
+  const alts = [...p.slice(0, 10)].map((q, digit) => ({ digit, score: toScore(q) })).sort((a, b) => a.score - b.score);
+  return { digit: alts[0].digit, score: alts[0].score, alts, notDigit: p[10] };
 }
 
 const digitTemplates = new Map(); // digit height in px -> templates

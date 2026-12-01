@@ -1,0 +1,64 @@
+# ml/ — the digit net
+
+A small CNN that reads fret digits in TAB staffs, as an alternative to the
+template matching in `app.js` (`matchDigit`). It is the first step of the plan
+in [`docs/ml-options.md`](../docs/ml-options.md): it proves the whole chain
+(generate data → train → run in the browser → measure in `validate.html`) on
+a small, low-risk piece of the pipeline.
+
+## What it does
+
+`detectFrets` in `app.js` finds glyph candidates on each string (runs of inked
+columns in a band around the line) and drops those that can't be digits by
+shape. Each remaining candidate goes to the recognizer. With the net:
+
+- input: the glyph box as a 12×16 ink-coverage grid (line pixels removed the
+  same way as for the templates), plus width and height in staff spacings and
+  the aspect ratio;
+- output: probabilities for 0–9 and "not a digit";
+- the result has the same shape as the template matcher's (best digit, score,
+  runner-ups), so the pitch cross-check against the notation staff works as
+  before;
+- it also gets glyphs down to 0.3 staff spacings tall (templates: 0.5), so the
+  small digits of grace notes can be read.
+
+The weights (`model/digit-net.json`, ~100 KB) are loaded at startup; the
+forward pass is plain JavaScript in `app.js` (`runDigitNet`), no ML runtime in
+the app. Without the file, or with `?digits=templates` in the URL, the app
+uses the templates.
+
+## Training data (all generated, no hand labeling)
+
+1. **LilyPond pieces** — `gen_pieces.py` writes random pieces (melody, melody +
+   bass, chords; grace notes, slides, dead notes, rests; tab-only rows with
+   rhythm stems) with random engraving (staff size, ~25 system fonts, bold,
+   digit size, line thickness, white-out). It also writes, per note, where the
+   note sits in the source and its string and fret. LilyPond's PDFs carry a
+   point-and-click link for every drawn note whose rectangle is the drawn fret
+   number, so every candidate inside a fret number's rectangle gets its digit,
+   and every candidate inside none is "not a digit". Pages where most fret
+   numbers don't come out as clean candidates are left out (their labels
+   would be unreliable).
+2. **Canvas strips** — tab strips drawn in the browser: six lines, fret numbers
+   and the other marks tabs print near the strings (H, P, Sl, B, X, ~, brackets,
+   slashes, …) in the browser's fonts. Most "not a digit" examples come from here.
+
+Some pages/strips are blurred before binarizing (thicker/thinner strokes), and
+training boxes are jittered by a pixel. Every 10th piece / strip is held out
+for validation. The real test is `validate.html` (real-world PDFs, never
+trained on).
+
+## Running it
+
+```bash
+ml/build_pieces.sh 300 1     # generate + render 300 pieces into ml/data/pieces/ (needs LilyPond)
+python3 ml/serve.py 8766     # dev server that can also save ml/data/ and ml/model/ files
+```
+
+Then open <http://localhost:8766/ml/train.html>: **1. Build dataset** (renders
+and labels everything, saves `ml/data/samples.bin`), **2. Train + save** (trains
+with TensorFlow.js, prints accuracy for net and templates on the held-out data,
+saves `ml/model/digit-net.json` and checks that `app.js`'s forward pass gives
+the same output). Compare in `validate.html` and `validate.html?digits=templates`.
+
+`ml/data/` is generated and not committed.

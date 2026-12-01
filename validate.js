@@ -215,7 +215,7 @@ async function run() {
     `<tr class="total"><td>All</td><td></td><td>${totals.ref}</td><td>${totals.ours}</td><td></td>
      <td colspan="7" class="text">${totals.matched} reference notes found (each PDF counted against its reference)</td></tr>`,
   );
-  status.textContent = 'Done.';
+  status.textContent = `Done. Fret digits read by ${digitNet ? 'the digit net' : 'template matching'} (add ?digits=templates to the URL to compare).`;
 }
 
 run();

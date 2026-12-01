@@ -6,6 +6,12 @@
       "runtimeExecutable": "python3",
       "runtimeArgs": ["-m", "http.server", "8765"],
       "port": 8765
+    },
+    {
+      "name": "ml",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": ["ml/serve.py", "8766"],
+      "port": 8766
     }
   ]
 }
