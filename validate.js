@@ -216,6 +216,9 @@ async function loadReference(pair) {
   await loadAlphaTab();
   const settings = new alphaTab.Settings();
   const score = alphaTab.importer.ScoreLoader.loadScoreFromBytes(new Uint8Array(bytes), settings);
+  // Swing ("triplet feel") changes only how straight notes are played back,
+  // not what is printed; compare against the printed rhythm.
+  for (const mb of score.masterBars) mb.tripletFeel = 0;
   const midiFile = new alphaTab.midi.MidiFile();
   new alphaTab.midi.MidiFileGenerator(score, settings, new alphaTab.midi.AlphaSynthMidiFileHandler(midiFile, true)).generate();
   const bin = midiFile.toBinary();

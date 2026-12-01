@@ -315,3 +315,51 @@ heads, rests, flags, dots and accidentals are characters with known codes (SMuFL
 MuseScore, Bravura-based fonts, LilyPond's Emmentaler), and stems and beams are simple
 paths. Reading those gives note values without the hand-written head/stem rules, and the
 same data labels raster training images for the symbol detector (step 3).
+
+## Roadmap step 1, part 2: notation symbols from the PDF's music font
+
+**What the fonts give** (first pages of 22 PDFs): MuseScore (MScore, Bravura) and Guitar Pro 6+
+(GPBravura) PDFs expose standard SMuFL code points through pdf.js — note heads (black, half,
+whole, x), augmentation dots, flags, rests, accidentals, clefs, time-signature digits. LilyPond's
+Emmentaler comes through as spaces only; Finale's Opus, TablEdit's Tef260 and Guitar Pro 5 use
+their own legacy codes; printed web tabs draw notation as plain paths. So this covers the newer
+programs only.
+
+**Reader** (`musicGlyphs`, `useMusicGlyphs`, `glyphValues` in `app.js`): where a notation staff
+has at least three SMuFL heads, they replace the pixel heads. A head's kind gives whole/half
+values exactly; heads clearly smaller than the rest are grace notes and get no time of their own;
+a flag glyph at the stem end overrides the counted beams; dots come from the dot glyph. **Rests**
+are new: they become events of their own (upper voice if printed high, lower if printed low), and
+a whole rest alone in a bar fills that bar whatever the meter — before, the timing step had no
+rests at all and bars with rests could never add up. Stems and beams are still read from pixels.
+`?glyphs=off` turns it off.
+
+**A reference fix found on the way:** Guitar Pro files can set "triplet feel" (swing), which
+alphaTab played into the reference MIDI, while the PDF prints straight eighths. `validate.js` now
+compares against the printed rhythm (triplet feel off). Two blues pieces in the local library went
+from 13–14 % to 47–85 % rhythm from that alone — they were mostly measurement error.
+
+| Weighted by reference notes | Rhythm, glyphs off → on | Durations, off → on |
+|---|---|---|
+| Repository (no SMuFL fonts) | 74.1 → 74.1 % | 69.8 → 69.8 % |
+| Local library | 69.4 → 69.3 % | 71.0 → 71.1 % |
+| PDMX held out | 61.3 → 62.9 % | 62.8 → 64.4 % |
+
+Per piece the effect is uneven: one PDMX score goes from 33 to 85 % rhythm, a few gain 4–8
+points, one loses 7. **Where rhythm is still lost** (bars by how their timing was found, glyphs on):
+
+| Set | complete | aligned | estimated | tab-only |
+|---|---|---|---|---|
+| Repository | 47 % | 17 % | 23 % | 13 % |
+| Local library | 49 % | 9 % | 42 % | 1 % |
+| PDMX held out | 36 % | 6 % | 19 % | 39 % |
+
+- *Estimated* bars (voices that still don't add up) dominate the library: tuplets aren't read at
+  all (one library piece has 900+ triplet notes), beams come from pixels, and the voice split is a
+  two-way guess.
+- *Tab-only* rows dominate PDMX: no notation staff, timing from x spacing only, although MuseScore
+  often draws rhythm stems and beams under the tab.
+
+Next candidates, in order of expected gain: read tuplet numbers (SMuFL tuplet digits, or text "3"
+over a bracket); read stems and beams from the PDF's paths for vector PDFs (and rhythm stems under
+tab rows); then the symbol detector + rhythm model (steps 3–4) for everything without a music font.

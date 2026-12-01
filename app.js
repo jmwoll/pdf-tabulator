@@ -61,7 +61,7 @@ async function loadPdf(file) {
 
     const ink = binarize(ctx.getImageData(0, 0, canvas.width, canvas.height));
     const staffs = detectStaffs(ink);
-    analyzeStaffs(ink, staffs, textFretsOn ? await pageTextItems(page, viewport) : null);
+    analyzeStaffs(ink, staffs, textFretsOn || musicGlyphsOn ? await pageTextItems(page, viewport) : null);
     for (const s of staffs) s.page = pages.length;
     pages.push({ pageEl, w: canvas.width, h: canvas.height, staffs });
   }
@@ -116,6 +116,7 @@ function saveTake(name = 'take.wav') {
 // the pitch from the tab alone (note.check stays undefined).
 function analyzeStaffs(ink, staffs, textItems) {
   let notation = null; // the notation staff right above the current TAB, if any
+  const glyphs = musicGlyphsOn && textItems ? musicGlyphs(textItems) : [];
   for (const s of staffs) {
     if (s.kind === 'notation') {
       notation = s;
@@ -123,7 +124,7 @@ function analyzeStaffs(ink, staffs, textItems) {
     }
     Object.assign(s, detectBars(ink, s));
     Object.assign(s, detectFrets(ink, s));
-    if (textItems) useTextFrets(ink, s, textItems);
+    if (textItems && textFretsOn) useTextFrets(ink, s, textItems);
     // A short last "bar" without any fret numbers only holds a courtesy time
     // signature printed after the row's final bar line.
     const last = s.bars[s.bars.length - 1];
@@ -132,8 +133,11 @@ function analyzeStaffs(ink, staffs, textItems) {
     if (notation && s.lines[0] - notation.lines[4] < 12 * s.spacing) {
       s.notation = notation;
       Object.assign(notation, detectHeads(ink, notation, s.lines[0] - s.spacing));
+      // Heads, dots, flags and rests from a music font, where the PDF has one.
+      if (glyphs.length) useMusicGlyphs(notation, glyphs, s.lines[0] - s.spacing);
       checkPitches(s, notation.heads);
       for (const h of notation.heads) readNoteShape(ink, notation, h);
+      if (notation.fromGlyphs) glyphValues(notation);
       notation.timeSig = detectTimeSignature(ink, notation);
     }
     notation = null;
@@ -644,6 +648,100 @@ function useTextFrets({ w, h, dark }, staff, items) {
   found.sort((a, b) => a.x - b.x || a.string - b.string);
   staff.textFrets = { found: found.length, glyphs: staff.notes.length, both, same };
   staff.notes = found;
+}
+
+// ---------------------------------------------------------------------------
+// Notation symbols from the PDF's music font
+//
+// Newer notation programs (MuseScore, Guitar Pro 6+, Dorico, ...) draw note
+// heads, dots, flags and rests as characters of a SMuFL music font (Bravura,
+// Leland, MScore, GP's Bravura, ...), with standard code points. Where a
+// notation staff has such heads, they replace the pixel heads: their kind
+// (whole / half / black) is exact, grace notes are told apart by size, and
+// rests become events, so bars with rests can add up. Stems and beams are
+// still read from pixels. ?glyphs=off turns this off.
+//
+// SMuFL places a glyph's origin on its staff position: note heads, dots and
+// rests are vertically centred on the text baseline (rests roughly), flags
+// hang from the stem end. One em is four staff spaces.
+
+const musicGlyphsOn = new URLSearchParams(location.search).get('glyphs') !== 'off';
+const SMUFL_HEADS = { 0xe0a0: 8, 0xe0a2: 4, 0xe0a3: 2, 0xe0a4: 1, 0xe0a9: 1 }; // double whole, whole, half, black, x
+const SMUFL_RESTS = { 0xe4e2: 8, 0xe4e3: 'bar', 0xe4e4: 2, 0xe4e5: 1, 0xe4e6: 0.5, 0xe4e7: 0.25, 0xe4e8: 0.125, 0xe4e9: 0.0625, 0xe4f4: 'bar', 0xe4f5: 2 };
+const SMUFL_DOT = 0xe1e7;
+const isFlag = (c) => c >= 0xe240 && c <= 0xe247; // 8th up/down, 16th, 32nd, 64th
+
+// Every private-use character of the page's text, one by one.
+function musicGlyphs(items) {
+  const out = [];
+  for (const it of items) {
+    const chars = [...it.str];
+    const cw = (it.x1 - it.x0) / chars.length;
+    chars.forEach((ch, k) => {
+      const code = ch.codePointAt(0);
+      if (code >= 0xe000 && code <= 0xf8ff) out.push({ code, x0: it.x0 + k * cw, w: cw, y: it.base, size: it.size });
+    });
+  }
+  return out;
+}
+
+function useMusicGlyphs(staff, glyphs, yMax) {
+  const sp = staff.spacing, em = 4 * sp;
+  const mine = glyphs.filter(
+    (g) => g.x0 >= staff.x0 - sp && g.x0 <= staff.x1 && g.y >= staff.lines[0] - 6 * sp && g.y <= Math.min(yMax, staff.lines[4] + 6 * sp) && g.size > 0.4 * em && g.size < 1.6 * em,
+  );
+  const headGlyphs = mine.filter((g) => SMUFL_HEADS[g.code]);
+  if (headGlyphs.length < 3) return;
+  const sizes = headGlyphs.map((g) => g.size).sort((a, b) => a - b);
+  const normal = sizes[sizes.length >> 1];
+  const width = (g) => (g.w > 0.6 * sp && g.w < 2 * sp ? g.w : 1.18 * sp);
+  staff.heads = headGlyphs
+    .filter((g) => g.size >= 0.8 * normal) // smaller heads are grace notes: no time of their own
+    .map((g) => ({
+      x: g.x0 + width(g) / 2,
+      y: g.y,
+      pos: Math.round((staff.lines[4] - g.y) / (sp / 2)),
+      hollow: SMUFL_HEADS[g.code] > 1,
+      glyphBeats: SMUFL_HEADS[g.code],
+      x0: g.x0,
+      y0: g.y - sp / 2,
+      x1: g.x0 + width(g),
+      y1: g.y + sp / 2,
+    }))
+    .sort((a, b) => a.x - b.x || a.y - b.y);
+  staff.dots = mine.filter((g) => g.code === SMUFL_DOT).map((g) => ({ x: g.x0 + Math.min(g.w, 0.4 * sp) / 2, y: g.y }));
+  staff.flags = mine.filter((g) => isFlag(g.code)).map((g) => ({ x: g.x0, y: g.y, beams: 1 + ((g.code - 0xe240) >> 1) }));
+  staff.rests = mine
+    .filter((g) => SMUFL_RESTS[g.code] !== undefined && g.size >= 0.8 * normal)
+    .map((g) => {
+      const v = SMUFL_RESTS[g.code];
+      const x = g.x0 + width(g) / 2;
+      const dotted = staff.dots.some((d) => d.x > x && d.x < x + 1.5 * sp && Math.abs(d.y - g.y) <= sp);
+      return { x, y: g.y, value: v === 'bar' ? 4 : v * (dotted ? 1.5 : 1), wholeBar: v === 'bar' };
+    });
+  staff.fromGlyphs = true;
+}
+
+// Values of glyph heads, after readNoteShape found stems, beams and dots:
+// whole and half notes from the head itself, a flag glyph at the stem end
+// overrides the counted beams.
+function glyphValues(staff) {
+  const sp = staff.spacing;
+  for (const h of staff.heads) {
+    if (!h.glyphBeats) continue;
+    const dot = h.dotted ? 1.5 : 1;
+    if (h.glyphBeats > 1) {
+      h.value = h.glyphBeats * dot;
+      continue;
+    }
+    if (h.stem) {
+      const flag = staff.flags.find(
+        (f) => Math.abs(f.x - h.stemX) <= 0.5 * sp && (h.stem === 'up' ? f.y < h.y && f.y > h.y - 6 * sp : f.y > h.y && f.y < h.y + 6 * sp),
+      );
+      if (flag) h.beams = flag.beams;
+    }
+    h.value = (1 / 2 ** h.beams) * dot;
+  }
 }
 
 // The glyph on string i (0-based) within the columns x0..x1, for a run whose
@@ -1399,8 +1497,11 @@ function barSplits(tab, bar) {
     }));
   };
   const voice = (events) => Object.assign(events.sort((a, b) => a.x - b.x), { sum: events.reduce((a, e) => a + e.value, 0) });
+  // Rests (read from a music font): events without heads, a fresh copy per split.
+  const rests = (tab.notation.rests || []).filter((r) => r.x > bar.x0 && r.x < bar.x1);
+  const restEvent = (r) => ({ x: r.x, y: r.y, heads: [], value: r.value, rest: true, wholeBar: r.wholeBar });
 
-  const single = [voice(group(heads, (h) => h.x, 0.5 * sp))];
+  const single = [voice([...group(heads, (h) => h.x, 0.5 * sp), ...rests.map(restEvent)])];
   const ups = heads.filter((h) => h.stem === 'up'), downs = heads.filter((h) => h.stem === 'down');
   if (!ups.length || !downs.length) return [single];
   const up = group(ups, (h) => h.stemX, 0.4 * sp);
@@ -1408,11 +1509,28 @@ function barSplits(tab, bar) {
   // Stemless heads (whole notes) join the voice that is shorter so far.
   const sum = (es) => es.reduce((a, e) => a + e.value, 0);
   for (const e of group(heads.filter((h) => !h.stem), (h) => h.x, 0.5 * sp)) (sum(up) <= sum(down) ? up : down).push(e);
+  // With two voices, the upper voice's rests are printed high, the lower's low.
+  const mid = tab.notation.lines[2];
+  for (const r of rests) {
+    const e = restEvent(r);
+    if (r.y < mid - 0.25 * sp) up.push(e);
+    else if (r.y > mid + 0.25 * sp) down.push(e);
+    else (sum(up) <= sum(down) ? up : down).push(e);
+  }
   return [[voice(up), voice(down)], single];
 }
 
 function placeNotationBar(b, L, events) {
   const sp = b.tab.notation.spacing;
+  // A whole rest alone in its voice fills the bar, whatever the meter.
+  for (const s of b.splits) {
+    for (const v of s) {
+      if (v.length && v.every((e) => e.wholeBar)) {
+        for (const e of v) e.value = L / v.length;
+        v.sum = L;
+      }
+    }
+  }
   const full = (v) => Math.abs(v.sum - L) < 1e-6;
   // Prefer the split with more complete voices and no overfull one.
   const score = (s) => s.filter(full).length - 2 * s.filter((v) => v.sum > L + 1e-6).length;
