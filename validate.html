@@ -29,7 +29,10 @@ matched stretch) that are in the reference. Rhythm: matched consecutive notes wh
 distance agrees. Duration: matched notes whose length agrees.
 If <code>additional_guitar_lib/pairs.json</code> exists (a local library, not in the repository and
 never used for training), its pairs are checked too; Guitar Pro references are turned into MIDI
-with alphaTab. <code>?set=repo</code> or <code>?set=local</code> checks one group only.</p>
+with alphaTab. So is <code>ml/data/pdmx_val/</code> (built by <code>ml/pdmx_val.py</code>): public-domain
+MuseScore scores from PDMX that the digit net never trained on, with MusicXML references.
+<code>?set=repo</code>, <code>?set=local</code> or <code>?set=pdmx</code> checks one group only;
+<code>?text=off</code> reads fret numbers from pixels even where the PDF has them as text.</p>
 <div id="status">Starting…</div>
 <table id="results">
   <thead><tr>

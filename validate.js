@@ -176,15 +176,27 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
 // a reference file, listed in LOCAL_DIR/pairs.json as
 //   [{ "dir": "sub/folder/", "ref": "piece.gp", "pdfs": ["piece.pdf"], "tracks": [0] }]
 // (dir relative to LOCAL_DIR; tracks optional, default: all non-drum tracks).
-// References can be MIDI or Guitar Pro (.gp/.gpx/.gp3-5), which alphaTab
-// turns into MIDI in memory. These are for checking only, never for training.
+// References can be MIDI, Guitar Pro (.gp/.gpx/.gp3-5) or MusicXML, which
+// alphaTab turns into MIDI in memory. These are for checking only, never for
+// training.
+//
+// The same format is read from ml/data/pdmx_val/pairs.json (generated, not
+// committed): PDMX scores (public domain / CC0 MuseScore engravings) that the
+// digit net held out from training, with their MusicXML as the reference.
 
-const LOCAL_DIR = 'additional_guitar_lib/';
+const LOCAL_SETS = [
+  { dir: 'additional_guitar_lib/', group: 'local' },
+  { dir: 'ml/data/pdmx_val/', group: 'pdmx' },
+];
 
-async function localPairs() {
-  const r = await fetch(LOCAL_DIR + 'pairs.json', { cache: 'no-store' });
-  if (!r.ok) return [];
-  return (await r.json()).map((p) => ({ ...p, dir: LOCAL_DIR + p.dir, local: true }));
+async function localPairs(groups) {
+  const out = [];
+  for (const { dir, group } of LOCAL_SETS) {
+    if (!groups.includes(group)) continue;
+    const r = await fetch(dir + 'pairs.json', { cache: 'no-store' });
+    if (r.ok) out.push(...(await r.json()).map((p) => ({ ...p, dir: dir + p.dir, local: true, group })));
+  }
+  return out;
 }
 
 let alphaTabLoaded = null;
@@ -200,7 +212,7 @@ const loadAlphaTab = () =>
 async function loadReference(pair) {
   const name = pair.ref ?? pair.midi;
   const bytes = await fetchBytes(name, pair.dir);
-  if (!/\.(gp|gpx|gp3|gp4|gp5)$/i.test(name)) return parseMidi(bytes);
+  if (!/\.(gp|gpx|gp3|gp4|gp5|musicxml|xml)$/i.test(name)) return parseMidi(bytes);
   await loadAlphaTab();
   const settings = new alphaTab.Settings();
   const score = alphaTab.importer.ScoreLoader.loadScoreFromBytes(new Uint8Array(bytes), settings);
@@ -217,13 +229,14 @@ async function loadReference(pair) {
 async function run() {
   const tbody = document.querySelector('#results tbody');
   const status = document.getElementById('status');
-  // ?set=repo: only the pairs in the repository; ?set=local: only the local library.
+  // ?set=repo, ?set=local, ?set=pdmx: one group only (comma-separated for several).
   const set = new URLSearchParams(location.search).get('set') || 'all';
-  const pairs = [...(set !== 'local' ? PAIRS : []), ...(set !== 'repo' ? await localPairs() : [])];
-  const totals = { repo: { ref: 0, ours: 0, matched: 0 }, local: { ref: 0, ours: 0, matched: 0 } };
+  const groups = set === 'all' ? ['repo', 'local', 'pdmx'] : set.split(',');
+  const pairs = [...(groups.includes('repo') ? PAIRS : []), ...(await localPairs(groups))];
+  const totals = Object.fromEntries(['repo', 'local', 'pdmx'].map((g) => [g, { ref: 0, ours: 0, matched: 0 }]));
   for (const pair of pairs) {
     const refName = pair.ref ?? pair.midi;
-    const group = pair.local ? totals.local : totals.repo;
+    const group = totals[pair.group || 'repo'];
     let ref;
     try {
       ref = await loadReference(pair);
@@ -247,7 +260,7 @@ async function run() {
         group.ours += ours.length;
         group.matched += c.matchedNotes.length;
         const end = (ns) => ns.reduce((m, n) => Math.max(m, n.onset + n.duration), 0);
-        row.innerHTML = `<td>${esc(pdf)}</td><td class="text">${esc(refName)}${pair.local ? ' (local)' : ''}</td><td>${ref.length}</td><td>${ours.length}</td>
+        row.innerHTML = `<td>${esc(pdf)}</td><td class="text">${esc(refName)}${pair.local ? ` (${pair.group})` : ''}</td><td>${ref.length}</td><td>${ours.length}</td>
           <td>${c.shift > 0 ? '+' : ''}${c.shift}</td>
           <td class="${grade(c.recall)}">${pct(c.recall)}</td><td class="${grade(c.precision)}">${pct(c.precision)}</td>
           <td class="${grade(c.rhythm)}">${pct(c.rhythm)}</td><td class="${grade(c.duration)}">${pct(c.duration)}</td>
@@ -259,7 +272,7 @@ async function run() {
       }
     }
   }
-  for (const [key, label] of [['repo', 'Repository'], ['local', 'Local library']]) {
+  for (const [key, label] of [['repo', 'Repository'], ['local', 'Local library'], ['pdmx', 'PDMX (held out)']]) {
     const t = totals[key];
     if (!t.ref) continue;
     tbody.insertAdjacentHTML(
@@ -268,7 +281,7 @@ async function run() {
        <td colspan="7" class="text">${t.matched} reference notes found (${pct(t.matched / t.ref)}; each PDF counted against its reference)</td></tr>`,
     );
   }
-  status.textContent = `Done. Fret digits read by ${digitNet ? 'the digit net' : 'template matching'} (add ?digits=templates to the URL to compare).`;
+  status.textContent = `Done. Fret digits read by ${digitNet ? 'the digit net' : 'template matching'}${textFretsOn ? ', from the PDF text where it has them' : ''} (?digits=templates, ?text=off to compare).`;
 }
 
 run();

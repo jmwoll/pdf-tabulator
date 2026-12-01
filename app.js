@@ -61,7 +61,7 @@ async function loadPdf(file) {
 
     const ink = binarize(ctx.getImageData(0, 0, canvas.width, canvas.height));
     const staffs = detectStaffs(ink);
-    analyzeStaffs(ink, staffs);
+    analyzeStaffs(ink, staffs, textFretsOn ? await pageTextItems(page, viewport) : null);
     for (const s of staffs) s.page = pages.length;
     pages.push({ pageEl, w: canvas.width, h: canvas.height, staffs });
   }
@@ -114,7 +114,7 @@ function saveTake(name = 'take.wav') {
 // Bars and fret numbers for every TAB staff; where a notation staff sits right
 // above it, also its note heads and the pitch cross-check. Tab-only rows keep
 // the pitch from the tab alone (note.check stays undefined).
-function analyzeStaffs(ink, staffs) {
+function analyzeStaffs(ink, staffs, textItems) {
   let notation = null; // the notation staff right above the current TAB, if any
   for (const s of staffs) {
     if (s.kind === 'notation') {
@@ -123,6 +123,7 @@ function analyzeStaffs(ink, staffs) {
     }
     Object.assign(s, detectBars(ink, s));
     Object.assign(s, detectFrets(ink, s));
+    if (textItems) useTextFrets(ink, s, textItems);
     // A short last "bar" without any fret numbers only holds a courtesy time
     // signature printed after the row's final bar line.
     const last = s.bars[s.bars.length - 1];
@@ -547,6 +548,102 @@ function detectFrets({ w, dark }, staff) {
   });
   notes.sort((a, b) => a.x - b.x || a.string - b.string);
   return { notes, rejected };
+}
+
+// ---------------------------------------------------------------------------
+// Fret numbers from the PDF's text
+//
+// Most tab PDFs that come from notation software (TablEdit, Guitar Pro,
+// MuseScore, LilyPond, PowerTab, ...) keep every fret number as a text item,
+// so pdf.js gives its value and position exactly; reading pixels is only
+// needed for scans and for PDFs that turned their text into outlines. A
+// staff takes its fret numbers from the text when
+//   - the text items sit on its strings: all digits, digit height between
+//     0.25 and 1.1 string spacings (not a time signature), centred within 0.4
+//     spacings of a line, inside the bars;
+//   - ink is drawn where the text is (an OCR layer on a scan is invisible);
+//   - there are enough of them (at least 3, and half as many as the glyph
+//     reader found);
+//   - where both readings have a number at the same place, they mostly agree
+//     (fonts with their own character codes, e.g. Guitar Pro 5's, give
+//     wrong digits).
+// ?text=off in the URL turns this off (to compare).
+
+const textFretsOn = new URLSearchParams(location.search).get('text') !== 'off';
+const DIGIT_EM = 0.72; // digit height / font size, about the same in common fonts
+
+// Upright text items of a page in canvas pixels: { str, x0, x1, base, size }.
+async function pageTextItems(page, viewport) {
+  const out = [];
+  try {
+    const tc = await page.getTextContent();
+    for (const it of tc.items) {
+      if (!it.str || !it.str.trim()) continue;
+      const t = pdfjsLib.Util.transform(viewport.transform, it.transform);
+      const size = Math.hypot(t[2], t[3]);
+      if (!(size > 0) || Math.abs(t[1]) > 0.01 * size || Math.abs(t[2]) > 0.01 * size || t[0] <= 0) continue;
+      out.push({ str: it.str, x0: t[4], x1: t[4] + it.width * viewport.scale, base: t[5], size });
+    }
+  } catch (e) {
+    console.warn('no text layer:', e);
+  }
+  return out;
+}
+
+function useTextFrets({ w, h, dark }, staff, items) {
+  const sp = staff.spacing;
+  const X0 = staff.bars.length ? staff.bars[0].x0 : staff.x0;
+  const X1 = staff.bars.length ? staff.bars[staff.bars.length - 1].x1 : staff.x1;
+  const nearLine = (y) => staff.lines.some((L) => Math.abs(y - L) <= Math.max(2, 0.1 * sp));
+  const found = [];
+  for (const it of items) {
+    // Digits, with the decorations tab programs put around them: brackets for
+    // ghost and tied notes, <> for harmonics, a dot after the number (TablEdit).
+    if (!/^[\s()<>\[\].*\d]+$/.test(it.str) || !/\d/.test(it.str)) continue;
+    const digitH = DIGIT_EM * it.size;
+    if (digitH < 0.25 * sp || digitH > 1.1 * sp) continue;
+    const cy = it.base - digitH / 2;
+    let string = 0, best = Infinity;
+    staff.lines.forEach((L, k) => {
+      if (Math.abs(cy - L) < best) { best = Math.abs(cy - L); string = k + 1; }
+    });
+    if (best > 0.4 * sp) continue;
+    const len = it.str.length, cw = (it.x1 - it.x0) / len;
+    for (const m of it.str.matchAll(/\d{1,2}/g)) {
+      const x0 = it.x0 + m.index * cw, x1 = x0 + m[0].length * cw;
+      if (x1 < X0 || x0 > X1) continue;
+      // Ink where the number is (rows on a string line don't count).
+      let inked = 0;
+      for (let x = Math.max(0, Math.floor(x0)); x <= Math.min(w - 1, Math.ceil(x1)); x++) {
+        for (let y = Math.max(0, Math.round(cy - digitH / 2)); y <= Math.min(h - 1, Math.round(cy + digitH / 2)); y++) {
+          if (!nearLine(y) && dark[y * w + x]) { inked++; break; }
+        }
+      }
+      if (inked < 2) continue;
+      found.push({
+        string,
+        x: (x0 + x1) / 2,
+        fret: Number(m[0]),
+        score: 0,
+        alts: [],
+        text: true,
+        box: { x0, y0: cy - digitH / 2, x1, y1: cy + digitH / 2 },
+      });
+    }
+  }
+  if (found.length < 3 || found.length < 0.5 * staff.notes.length) return;
+  // Agreement with the glyph reader where both have a number.
+  let both = 0, same = 0;
+  for (const t of found) {
+    const g = staff.notes.find((n) => n.string === t.string && Math.abs(n.x - t.x) < 0.5 * sp);
+    if (!g) continue;
+    both++;
+    if (g.fret === t.fret) same++;
+  }
+  if (both >= 5 && same < 0.7 * both) return;
+  found.sort((a, b) => a.x - b.x || a.string - b.string);
+  staff.textFrets = { found: found.length, glyphs: staff.notes.length, both, same };
+  staff.notes = found;
 }
 
 // The glyph on string i (0-based) within the columns x0..x1, for a run whose

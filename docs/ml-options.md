@@ -214,3 +214,104 @@ system fonts at LilyPond's default size draw digits as tall as the string gap, s
 kept at −1 or below; Pango font names take `"Tahoma Bold"`, not `"Tahoma, Bold"`; Helvetica
 Neue sits off the line in LilyPond and is left out. Pages where fewer than 80 % of the fret
 numbers come out as clean candidates are dropped from training.
+
+## Roadmap: next steps for the architecture
+
+State after the off-centre fix: 94 % of reference notes found on the repository set, 71 % on the
+local library. Weakest now: rhythm and durations (often 12–60 % on real PDFs), capo and
+alternate tunings (the tab ↔ notation cross-check doesn't know about them), and precision on
+some engravings (~50 % on Guitar Pro exports).
+
+New data on the way: **PDMX**, a CC0 collection of MuseScore scores, each as MusicXML (exact
+strings, frets, durations, voices) plus a PDF; about a thousand of them have a TAB staff. That
+is real engraving with exact ground truth, which neither generator can provide. Use only scores
+whose licence field allows it.
+
+1. **Read the PDF's vector layer before reading pixels.** Many PDFs (Guitar Pro, MuseScore,
+   TablEdit, LilyPond) store fret numbers as text with exact positions, and notation symbols as
+   characters of a music font (SMuFL code points for heads, rests, flags, accidentals, clefs);
+   stems, beams and bar lines are simple paths. pdf.js exposes all of it.
+   - In the app: a reader for such PDFs, with the raster pipeline as fallback for scans.
+   - For training: exact symbol boxes on real engravings for free. Render PDMX pages to
+     images, label them from the vector layer, train raster models that then also work on
+     scans.
+   - First check how many PDMX and library PDFs keep text and glyphs rather than outlines.
+2. **A consistency layer instead of hard thresholds.** Combine the digit net's probabilities,
+   the notation's pitches, playability (hand span, one note per string), the bar's length and
+   a per-piece capo/tuning offset (the shift where tab and notation agree best) in a small
+   per-bar solver. Fixes the capo problem and wrong "corrections", raises precision; needs no
+   new data.
+3. **Symbol detector for one system** (3b above): fret numbers, filled/hollow heads, stems,
+   beams, flags, rests by type, dots, ties, repeat signs, voltas, time signatures, rhythm stems
+   under tab rows. 2–10 MB, onnxruntime-web; replaces the hand-written head and stem rules,
+   which is where rhythm fails. Labels: PDMX vector layer (step 1), LilyPond with a full
+   object-box dump (the point-and-click links only cover notes), canvas strips.
+4. **Rhythm model on top of the detected symbols.** A small sequence model (< 1 M parameters)
+   per bar predicting each note's onset and duration, trained on PDMX MusicXML (bars matched
+   to the page by aligning with our own bar detection). Replaces the timing rules that fall
+   back to guessing.
+5. **Retrain the digit net with PDMX** fret glyphs, and keep a held-out PDMX split as a third
+   validation set (MuseScore engraving, public domain, MusicXML references via alphaTab).
+   Can also win back the small precision loss on two TablEdit PDFs.
+6. **End-to-end model per system** (3c above), image → token sequence. PDMX makes it feasible
+   for the first time (tens of thousands of system crops with exact sequences), but it is
+   20–40 M parameters, gives no positions without extra work and is harder to debug. Only if
+   3 + 4 plateau, or as a second opinion next to the rule pipeline.
+7. **Infrastructure.** Validation that runs without the browser pane (a headless browser run),
+   with results per engraver family (TablEdit, Guitar Pro, MuseScore, LilyPond, scans);
+   training in PyTorch with ONNX export once models grow; one written rule for which sources
+   may train (generated data, CC0 PDMX) and which only validate (the local library).
+
+Suggested order: 1 + 5 first (vector-layer check, PDMX as a validation set, digit net
+retrained), 2 in parallel (no data needed), then 3 + 4 (detector and rhythm model), where the
+remaining large errors are. Steps that train on PDMX wait for the PDMX evaluation; steps 1 (as
+an app reader) and 2 only touch `app.js`.
+
+## Roadmap step 1, part 1: fret numbers from the PDF text
+
+**Survey** (first two pages of 118 PDFs; "text frets" = at least 20 all-digit text items):
+
+| Set | PDFs | with text frets | with a music font embedded |
+|---|---|---|---|
+| Repository real-world PDFs | 14 | 13 | 5 |
+| LilyPond examples (sample) | 2 | 2 | 2 |
+| Local library, pairs | 12 | 11 | 4 |
+| Local library, random sample | 60 | 47 | 29 |
+| PDMX sample | 30 | 24 | 30 |
+
+The rest are scans, PDFs whose text was turned into outlines, and exporters that draw frets in
+their own font with private character codes (Guitar Pro 5, some MuseScore jazz-font files).
+Music fonts seen: MScore, Leland, Bravura (and Guitar Pro's variants of it), Emmentaler,
+Opus, Maestro, Tef260 (TablEdit), Guitar Pro 5 — SMuFL fonts in the newer programs.
+
+**Reader** (`pageTextItems` + `useTextFrets` in `app.js`): text items made of digits (with the
+usual decorations: brackets, `<>`, a trailing dot) that sit on a string of a detected TAB staff,
+are digit-sized, lie inside the bars and have ink under them (so an invisible OCR layer on a
+scan is ignored). A staff takes its frets from the text when there are enough such items and,
+where text and glyph reader both have a number, they agree in ≥ 70 % of cases (this is what
+rejects private-code fonts — the Guitar Pro 5 PDF falls back to pixels as it should).
+`?text=off` turns it off.
+
+**New validation group:** `ml/pdmx_val.py` builds `ml/data/pdmx_val/` from the PDMX scores the
+digit net held out (single-part, six-string tabs; 19 pieces, ~5,300 reference notes,
+MusicXML references read by alphaTab). Four- and five-string bass tabs were taken out: the
+app reads guitar tab, and they produced no staffs at all.
+
+| Reference notes found | Text off | Text on |
+|---|---|---|
+| Repository | 2624 / 2801 | 2625 |
+| Local library | 11301 / 15846 | 11545 (+244) |
+| PDMX, held out | 4526 / 5291 | 4547 |
+
+(Both columns use the digit net retrained with PDMX data.) Where text and glyph reading
+overlap they agree on almost every fret, so this mostly adds the frets the glyph reader
+missed — up to +8 points recall on one library piece — and costs a little only on one
+TablEdit PDF (77 → 76 %). The lesson is the same as with the digit net: **on PDFs from
+notation software, reading fret numbers is solved**; what's left is staff and bar
+detection on unusual layouts and above all timing (rhythm 12–100 %, durations 11–100 %).
+
+**Next, step 1 part 2:** the same idea for rhythm. In PDFs with an embedded music font, note
+heads, rests, flags, dots and accidentals are characters with known codes (SMuFL in
+MuseScore, Bravura-based fonts, LilyPond's Emmentaler), and stems and beams are simple
+paths. Reading those gives note values without the hand-written head/stem rules, and the
+same data labels raster training images for the symbol detector (step 3).
