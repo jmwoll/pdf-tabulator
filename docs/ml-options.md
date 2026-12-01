@@ -135,9 +135,12 @@ Held-out generated data (never trained on):
 
 | | Net | Templates |
 |---|---|---|
-| LilyPond pages, digits read right | 99.1 % | 95.7 % |
-| Canvas strips, digits read right | 98.3 % | 89.5 % |
+| LilyPond pages, digits read right | 99.1 % (v2: 100 %) | 95.7 % (v2 data: 90.2 %) |
+| Canvas strips, digits read right | 98.3 % (v2: 97.3 %) | 89.5 % (v2 data: 86.3 %) |
 | Canvas strips, "not a digit" recognised | 94.7 % | 64.6 % |
+
+(v2 = retrained with italic digits added, see below; its held-out sets include italics, which
+the templates handle badly.)
 
 `validate.html` (real PDFs + LilyPond examples), net vs. templates: 2523 vs. 2517 reference
 notes found and 11 fewer extra notes; precision up on StrawberryFields (89 → 94 %),
@@ -157,6 +160,33 @@ What this tells us:
   numbers *and* rhythm symbols (where the real PDFs lose most: rhythm 12–100 %, duration
   24–91 %), trained on the same generators extended with box labels for stems, beams,
   flags, rests and dots.
+
+### Second check: a local library (not in the repository)
+
+`validate.html` also reads `additional_guitar_lib/pairs.json` if present: a private, gitignored
+library used for checking only, never for training. Its pairs have Guitar Pro references, which
+alphaTab turns into MIDI in memory. 12 pieces, ~15,800 reference notes, mostly Guitar Pro
+exports and printed web tabs — engraving styles the repository's test set doesn't have.
+
+| | Templates | Net v1 | Net v2 (+ italics) |
+|---|---|---|---|
+| Local library: reference notes found | 9189 (58 %) | 9041 (57 %) | 9214 (58 %) |
+| Repository: reference notes found | 2517 | 2523 | 2524 |
+| Repository: notes we output (fewer = fewer extras) | 5166 | 5155 | 5191 |
+
+What it showed:
+
+- One PDF prints its fret numbers in **italics**; v1 had never seen italic digits and read a
+  slanted 1 as 7 and rejected slanted 0s. Adding italic and bold-italic to both generators
+  (v2) fixed it — the library only told us what was missing; nothing from it was trained on.
+- v2 is best on the library but accepts a few more stray marks as digits on two TablEdit
+  PDFs (precision 65 → 63 % and 96 → 92 %). The acceptance threshold or more "not a digit"
+  examples of those marks could win that back.
+- **3 of the 12 pieces yield no notes at all**, with templates and net alike: their Guitar Pro
+  export draws digits ~0.15 string spacings above the line, so the candidate finder rejects
+  every one as "taller than a digit" before any recognizer sees it. Same lesson as above:
+  the next gains are in finding glyphs (detection), not in reading them.
+- Rhythm/duration on the library are often far below the repository's (down to 13–24 %).
 
 Generator lessons: glissandos must be made breakable or LilyPond can't break lines; many
 system fonts at LilyPond's default size draw digits as tall as the string gap, so sizes are

@@ -142,6 +142,7 @@ function syntheticStrip(rng) {
 
   const font = STRIP_FONTS[Math.floor(rng() * STRIP_FONTS.length)];
   const weight = rng() < 0.35 ? 'bold' : 'normal';
+  const style = rng() < 0.25 ? 'italic' : 'normal';
   const whiteout = rng() < 0.5;
   const drawn = []; // { string, x0, x1, label }
   let x = 60 + rng() * sp;
@@ -150,7 +151,7 @@ function syntheticStrip(rng) {
     const isDigit = rng() < 0.6;
     const text = isDigit ? String(rng() < 0.7 ? Math.floor(rng() * 10) : Math.floor(rng() * 25)) : JUNK[Math.floor(rng() * JUNK.length)];
     const h = sp * (0.45 + rng() * 0.4) * (isDigit ? 1 : 0.7 + rng() * 0.6);
-    ctx.font = `${weight} ${(h / 0.72).toFixed(1)}px ${font}`;
+    ctx.font = `${style} ${weight} ${(h / 0.72).toFixed(1)}px ${font}`;
     const m = ctx.measureText(text);
     const ink = m.actualBoundingBoxAscent + m.actualBoundingBoxDescent;
     const y = lines[string - 1] + (m.actualBoundingBoxAscent - ink / 2) + (isDigit ? 0 : (rng() - 0.5) * 0.3 * sp);

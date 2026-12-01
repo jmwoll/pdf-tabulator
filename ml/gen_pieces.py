@@ -158,7 +158,7 @@ def piece(rng, title):
 
     font = rng.choice(FONTS)
     tab_with = [
-        f'\\override TabNoteHead.font-name = "{font}{" Bold" if rng.random() < 0.3 else ""}"',
+        f'\\override TabNoteHead.font-name = "{font}{rng.choices(["", " Bold", " Italic", " Bold Italic"], [0.5, 0.25, 0.12, 0.13])[0]}"',
         f'\\override TabNoteHead.font-size = #{rng.choice([-3, -2.5, -2, -1.5, -1, -1])}',
         f'\\override StaffSymbol.thickness = #{rng.choice([0.6, 0.8, 1, 1, 1.3, 1.8])}',
     ]

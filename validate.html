@@ -26,7 +26,10 @@
 the exported MIDI is read back and compared note by note with the reference MIDI of the same
 piece. Recall: share of reference notes found. Precision: share of our notes (within the
 matched stretch) that are in the reference. Rhythm: matched consecutive notes whose time
-distance agrees. Duration: matched notes whose length agrees.</p>
+distance agrees. Duration: matched notes whose length agrees.
+If <code>additional_guitar_lib/pairs.json</code> exists (a local library, not in the repository and
+never used for training), its pairs are checked too; Guitar Pro references are turned into MIDI
+with alphaTab. <code>?set=repo</code> or <code>?set=local</code> checks one group only.</p>
 <div id="status">Starting…</div>
 <table id="results">
   <thead><tr>

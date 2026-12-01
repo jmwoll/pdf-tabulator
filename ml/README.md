@@ -31,7 +31,7 @@ uses the templates.
 
 1. **LilyPond pieces** — `gen_pieces.py` writes random pieces (melody, melody +
    bass, chords; grace notes, slides, dead notes, rests; tab-only rows with
-   rhythm stems) with random engraving (staff size, ~25 system fonts, bold,
+   rhythm stems) with random engraving (staff size, ~25 system fonts, bold, italic,
    digit size, line thickness, white-out). It also writes, per note, where the
    note sits in the source and its string and fret. LilyPond's PDFs carry a
    point-and-click link for every drawn note whose rectangle is the drawn fret
