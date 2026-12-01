@@ -69,8 +69,11 @@ async function loadPdf(file) {
   // Timing runs over the whole piece: bars are numbered and ties are followed
   // across rows and pages.
   const tabs = pages.flatMap((p) => p.staffs.filter((s) => s.kind === 'tab'));
+  // Capo / tuning: from how tab and notation line up over the whole piece.
+  const tuning = applyTuning(tabs);
+  if (tuning.match.some((o) => o)) console.log('tuning:', tuning);
   const timing = computeTiming(tabs);
-  lastScore = { pages, tabs, ...timing };
+  lastScore = { pages, tabs, tuning, ...timing };
   console.log('score:', lastScore);
 
   let barNo = 0; // bars counted so far, in page order (not playing order)
@@ -1183,18 +1186,39 @@ function staffPositions(writtenMidi) {
   return new Set([octave * 7 + SHARP[pc] - E4, octave * 7 + FLAT[pc] - E4]);
 }
 
+// A piece's tuning, as found by estimateTuning, per string in semitones:
+//   match: where the notation shows a fret's pitch, relative to standard
+//          tuning written an octave up (capo or tuning as notated; -12 if the
+//          notation is at sounding pitch);
+//   sound: the string's offset from the others (alternate tunings such as
+//          drop D or DADGAD). A capo or a tuning that moves all strings
+//          alike can't be told from the notation (Guitar Pro, for one,
+//          notates a half-step-down piece as if in standard tuning), so no
+//          uniform shift is added to the sound.
+const STANDARD_TUNING = { match: [0, 0, 0, 0, 0, 0], sound: [0, 0, 0, 0, 0, 0] };
+const soundingMidi = (tab, string, fret) => OPEN_STRINGS[string - 1] + fret + (tab.tuning || STANDARD_TUNING).sound[string - 1];
+const writtenMidi = (tab, string, fret) => OPEN_STRINGS[string - 1] + fret + (tab.tuning || STANDARD_TUNING).match[string - 1] + 12;
+
 function checkPitches(tab, heads) {
   // Heads a second apart sit on opposite sides of the stem, so allow up to
   // one staff space sideways; take the closest fitting head.
   const reach = 1.0 * tab.notation.spacing;
   const claimed = new Set();
   const nearOf = (n) => heads.filter((h) => Math.abs(h.x - n.x) <= reach).sort((a, b) => Math.abs(a.x - n.x) - Math.abs(b.x - n.x));
-  const at = (n, midi) => nearOf(n).find((h) => !claimed.has(h) && staffPositions(midi + 12).has(h.pos));
+  const at = (n, fret) => nearOf(n).find((h) => !claimed.has(h) && staffPositions(writtenMidi(tab, n.string, fret)).has(h.pos));
+
+  // Running again (with another tuning): undo the previous run's choices.
+  for (const n of tab.notes) {
+    if (n.readAs !== undefined) n.fret = n.readAs;
+    delete n.readAs;
+    n.head = undefined;
+    n.check = undefined;
+  }
 
   // Pass 1: notes whose read fret fits a head.
   for (const n of tab.notes) {
-    n.midi = OPEN_STRINGS[n.string - 1] + n.fret;
-    n.head = at(n, n.midi);
+    n.midi = soundingMidi(tab, n.string, n.fret);
+    n.head = at(n, n.fret);
     if (n.head) {
       n.check = 'ok';
       claimed.add(n.head);
@@ -1205,13 +1229,13 @@ function checkPitches(tab, heads) {
   for (const n of tab.notes) {
     if (n.head) continue;
     const alt = (n.alts || []).find(
-      (a) => a.digit !== n.fret && a.score <= MAX_SCORE && a.score - n.score <= 0.05 && at(n, OPEN_STRINGS[n.string - 1] + a.digit),
+      (a) => a.digit !== n.fret && a.score <= MAX_SCORE && a.score - n.score <= 0.05 && at(n, a.digit),
     );
     if (alt) {
       n.readAs = n.fret;
       n.fret = alt.digit;
-      n.midi = OPEN_STRINGS[n.string - 1] + n.fret;
-      n.head = at(n, n.midi);
+      n.midi = soundingMidi(tab, n.string, n.fret);
+      n.head = at(n, n.fret);
       n.check = 'corrected';
       claimed.add(n.head);
     } else {
@@ -1289,6 +1313,104 @@ function detectTimeSignature({ w, dark }, staff) {
     if (d && [2, 4, 8, 16].includes(d.digit) && u.digit > 0) found.push({ x: u.x, num: u.digit, den: d.digit, beats: (u.digit * 4) / d.digit });
   }
   return found;
+}
+
+// ---------------------------------------------------------------------------
+// Tuning and capo
+//
+// The tab says which fret on which string; the notation says which pitch.
+// With a capo or another tuning the two disagree by a fixed number of
+// semitones (per string), and then almost every fret fails the cross-check
+// above — which also costs those notes their rhythm, since a note's timing
+// comes from its matched head. So the offset is estimated once per piece.
+//
+// A head only gives a letter (its staff position), not the accidental, so
+// each note fits three neighbouring offsets (natural, sharp, flat) and
+// counting fits can't tell them apart. But under the right offset each
+// letter keeps the same accidental throughout (the key signature: F always
+// sharp in G major), while a wrong one scatters them. So for every offset
+// from -17 to +9 the notes near a head give (letter, accidental) pairs, and
+// the offset scores the notes whose letter has its most common accidental.
+//   - The best offset over all strings wins if it explains at least half
+//     the notes and clearly more than standard tuning does.
+//   - A single string keeps its own offset (drop D, DADGAD, ...) when it has
+//     enough notes and its own offset clearly explains more of them under the
+//     piece's key profile.
+// ?tuning=off keeps standard tuning.
+
+const tuningOn = new URLSearchParams(location.search).get('tuning') !== 'off';
+const LETTER_SEMIS = [0, 2, 4, 5, 7, 9, 11]; // C D E F G A B
+
+function estimateTuning(tabs) {
+  const OFFSETS = Array.from({ length: 27 }, (_, i) => i - 17);
+  // obs[s]: per note on string s, its fret and the heads near it.
+  const obs = Array.from({ length: 6 }, () => []);
+  for (const tab of tabs) {
+    if (!tab.notation) continue;
+    const reach = tab.notation.spacing;
+    for (const n of tab.notes) {
+      const near = tab.notation.heads.filter((h) => Math.abs(h.x - n.x) <= reach);
+      if (near.length) obs[n.string - 1].push({ fret: n.readAs ?? n.fret, pos: near.map((h) => h.pos) });
+    }
+  }
+  const total = obs.reduce((a, o) => a + o.length, 0);
+  if (total < 10) return { ...STANDARD_TUNING, evidence: total };
+
+  // The (letter, accidental) a note would have under offset o, or null.
+  const spell = (s, fret, positions, o) => {
+    const q = OPEN_STRINGS[s] + fret + o + 12;
+    let best = null;
+    for (const p of positions) {
+      const d = p + 30; // diatonic steps from C0 (30 = E4, the bottom line)
+      const natural = 12 * (Math.floor(d / 7) + 1) + LETTER_SEMIS[d % 7];
+      const alt = q - natural;
+      if (Math.abs(alt) <= 1 && (!best || Math.abs(alt) < Math.abs(best.alt))) best = { letter: d % 7, alt };
+    }
+    return best;
+  };
+  // Per offset: counts per letter and accidental, over the given strings.
+  const profile = (o, strings) => {
+    const c = Array.from({ length: 7 }, () => new Map());
+    for (const s of strings) for (const ob of obs[s]) {
+      const sp = spell(s, ob.fret, ob.pos, o);
+      if (sp) c[sp.letter].set(sp.alt, (c[sp.letter].get(sp.alt) || 0) + 1);
+    }
+    return c;
+  };
+  const consistent = (c) => c.reduce((a, m) => a + Math.max(0, ...m.values()), 0);
+  const ALL = [0, 1, 2, 3, 4, 5];
+  const scores = new Map(OFFSETS.map((o) => [o, consistent(profile(o, ALL))]));
+  let best = 0;
+  for (const o of OFFSETS) if (scores.get(o) > scores.get(best) || (scores.get(o) === scores.get(best) && Math.abs(o) < Math.abs(best))) best = o;
+  if (best !== 0 && (scores.get(best) < 0.5 * total || scores.get(best) < 1.3 * scores.get(0))) best = 0;
+
+  // Per string: notes whose accidental agrees with the piece's key profile.
+  const key = profile(best, ALL).map((m) => [...m].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 0);
+  const fits = (s, o) => obs[s].filter((ob) => { const sp = spell(s, ob.fret, ob.pos, o); return sp && sp.alt === key[sp.letter]; }).length;
+  const match = new Array(6).fill(best);
+  for (const s of ALL) {
+    if (obs[s].length < 8) continue;
+    let own = best;
+    for (const o of OFFSETS) if (fits(s, o) > fits(s, own)) own = o;
+    if (own !== best && fits(s, own) >= 1.5 * fits(s, best) && fits(s, own) >= 0.6 * obs[s].length) match[s] = own;
+  }
+  // Sound: only how the strings differ from each other (see STANDARD_TUNING).
+  const counts = new Map();
+  for (const o of match) counts.set(o, (counts.get(o) || 0) + 1);
+  const common = [...counts].sort((a, b) => b[1] - a[1])[0][0];
+  return { match, sound: match.map((o) => o - common), evidence: total, explained: Math.round((100 * scores.get(best)) / total) };
+}
+
+// Estimate the tuning and redo the pitch cross-check and every note's pitch
+// with it.
+function applyTuning(tabs) {
+  const tuning = tuningOn ? estimateTuning(tabs) : { ...STANDARD_TUNING };
+  for (const tab of tabs) {
+    tab.tuning = tuning;
+    if (tab.notation) checkPitches(tab, tab.notation.heads);
+    else for (const n of tab.notes) n.midi = soundingMidi(tab, n.string, n.fret);
+  }
+  return tuning;
 }
 
 // ---------------------------------------------------------------------------

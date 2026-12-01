@@ -363,3 +363,40 @@ points, one loses 7. **Where rhythm is still lost** (bars by how their timing wa
 Next candidates, in order of expected gain: read tuplet numbers (SMuFL tuplet digits, or text "3"
 over a bracket); read stems and beams from the PDF's paths for vector PDFs (and rhythm stems under
 tab rows); then the symbol detector + rhythm model (steps 3–4) for everything without a music font.
+
+## Roadmap step 2, first part: tuning and capo
+
+The tab gives fret and string, the notation the pitch; with a capo or another tuning they disagree
+by a fixed number of semitones per string. Before, that made nearly every fret fail the tab ↔
+notation cross-check ("mismatch"), and since a note gets its timing from its matched head, those
+notes also lost their rhythm.
+
+`estimateTuning` / `applyTuning` in `app.js` estimate the offset once per piece, from all notes
+that have heads near them:
+
+- A head gives a letter, not an accidental, so each note fits three neighbouring offsets. Counting
+  fits can't separate them; instead, the offset is chosen under which **each letter keeps the same
+  accidental** throughout (in effect inferring the key signature) — a wrong offset scatters them.
+- A single string keeps its own offset (drop D, DADGAD, ...) when it has enough notes and its own
+  offset clearly explains more of them under the piece's key profile.
+- The offset is used in full for matching tab to notation. For the **sound** only the strings'
+  differences from each other are applied, never a uniform shift: a capo or a tuning that moves all
+  strings alike can't be told from the notation (Guitar Pro notates a half-step-down piece as if
+  in standard tuning). Reading "Capo N" from the PDF's text would be the way to get that part.
+- `?tuning=off` keeps standard tuning.
+
+Checked against the tunings stored in the library's Guitar Pro files: standard-tuned pieces stay
+standard; for alternate tunings the shape is mostly but not always right (one piece exact but for
+one string, two pieces partly wrong) — yet matching recovers almost completely, because it
+tolerates a semitone either way (one piece: 148 → 452 of 455 frets confirmed by the notation).
+
+| Weighted by reference notes | Recall | Precision | Rhythm | Durations |
+|---|---|---|---|---|
+| Repository (all standard tuning) | 93.6 → 93.6 | 93.7 → 93.7 | 74.1 → 74.1 | 69.8 → 69.8 |
+| Local library | 72.9 → **75.8** | 80.6 → **82.9** | 69.3 → **71.1** | 71.1 → **72.9** |
+| PDMX held out (all standard tuning) | 86.1 → 86.1 | 94.1 → 94.1 | 62.9 → 62.9 | 64.4 → 64.4 |
+
+The three alternate-tuning pieces gain 13–21 points recall and 6–20 points rhythm; one piece
+loses 2 points recall, one loses durations. Still open in step 2: per-bar consistency of the
+voices with the bar length (that belongs with tuplets, the main rhythm gap), playability checks,
+and reading "Capo N" / tuning text for the absolute pitch.
