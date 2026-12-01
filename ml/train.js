@@ -13,7 +13,7 @@
 
 const PIECES = 'data/pieces/';
 const IN = NET_W * NET_H + 3; // grid + extra features
-const REC = IN + 4; // + label, validation flag, template prediction, source (0 LilyPond, 1 canvas)
+const REC = IN + 4; // + label, validation flag, template prediction, source (0 LilyPond, 1 canvas, 2 PDMX)
 const log = (...a) => {
   const el = document.getElementById('log');
   el.textContent += a.join(' ') + '\n';
@@ -198,6 +198,91 @@ function syntheticStrip(rng) {
   return { samples, page: c };
 }
 
+// ---------------------------------------------------------------------------
+// Third source: real MuseScore engravings from PDMX (public-domain / CC0
+// scores, dataset CC BY 4.0; see README). In these PDFs every fret number is
+// a text item, so pdf.js gives its value and box. A text item that is all
+// digits and sits centred on a line of a detected TAB staff is a fret number;
+// candidates in it get its digits like with the LilyPond links. Candidates
+// inside any other text item (time signatures in the music font, letters,
+// numbers that aren't frets) are skipped: they could be digit-shaped.
+// ml/data/pdmx/usable_tab_pdfs.json lists the scores whose PDFs show their
+// frets as text and have no license conflict.
+
+const PDMX = 'data/pdmx/';
+const PDMX_PAGES_PER_SCORE = 1; // at most this many usable pages per score (up to 2 more are tried); all ~6400 would swamp the other sources
+
+async function pdmxCandidates(page, rng) {
+  const viewport = page.getViewport({ scale: RENDER_SCALE });
+  const canvas = document.createElement('canvas');
+  canvas.width = viewport.width;
+  canvas.height = viewport.height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  await page.render({ canvasContext: ctx, viewport }).promise;
+  if (rng() < 0.4) {
+    const c2 = document.createElement('canvas');
+    c2.width = canvas.width;
+    c2.height = canvas.height;
+    const x2 = c2.getContext('2d', { willReadFrequently: true });
+    x2.fillStyle = '#fff';
+    x2.fillRect(0, 0, c2.width, c2.height);
+    x2.filter = `blur(${(0.4 + rng() * 0.9).toFixed(2)}px)`;
+    x2.drawImage(canvas, 0, 0);
+    ctx.drawImage(c2, 0, 0);
+  }
+  const img = binarize(ctx.getImageData(0, 0, canvas.width, canvas.height));
+  const staffs = detectStaffs(img).filter((s) => s.kind === 'tab');
+  digitSamples = [];
+  for (const s of staffs) {
+    Object.assign(s, detectBars(img, s));
+    detectFrets(img, s);
+  }
+  const samples = digitSamples;
+  digitSamples = null;
+
+  // Text boxes in canvas pixels (baseline at y; glyphs reach ~0.75 em up).
+  const frets = [], other = [];
+  for (const it of (await page.getTextContent()).items) {
+    const str = it.str.trim();
+    if (!str) continue;
+    const m = pdfjsLib.Util.transform(viewport.transform, it.transform);
+    const em = Math.hypot(m[2], m[3]);
+    const r = { x0: m[4], x1: m[4] + it.width * RENDER_SCALE, y0: m[5] - 0.8 * em, y1: m[5] + 0.1 * em, members: [] };
+    if (/^\d{1,2}$/.test(str)) {
+      const cy = m[5] - 0.36 * em;
+      const staff = staffs.find((s) => cy > s.lines[0] - s.spacing / 2 && cy < s.lines[5] + s.spacing / 2 && r.x0 > s.x0 - s.spacing && r.x1 < s.x1 + s.spacing);
+      if (staff) {
+        const i = staff.lines.reduce((bi, L, k) => (Math.abs(L - cy) < Math.abs(staff.lines[bi] - cy) ? k : bi), 0);
+        if (Math.abs(staff.lines[i] - cy) < 0.3 * staff.spacing) {
+          frets.push({ ...r, staff, string: i + 1, fret: str });
+          continue;
+        }
+      }
+    }
+    other.push(r);
+  }
+
+  const inside = (c, r) => {
+    const cx = c.box.x0 + c.box.w / 2, cy = c.box.y0 + c.box.h / 2;
+    return cx >= r.x0 - 2 && cx <= r.x1 + 2 && cy >= r.y0 - 2 && cy <= r.y1 + 2;
+  };
+  for (const c of samples) {
+    const hits = frets.filter((f) => f.staff === c.staff && f.string === c.string && inside(c, f));
+    if (hits.length > 1 || (hits.length === 0 && other.some((o) => inside(c, o)))) c.label = -1;
+    else if (hits.length === 0) c.label = 10;
+    else hits[0].members.push(c);
+  }
+  let expected = 0, found = 0;
+  for (const f of frets) {
+    expected += f.fret.length;
+    f.members.sort((a, b) => a.box.x0 - b.box.x0);
+    const ok = f.members.length === f.fret.length;
+    if (ok) found += f.fret.length;
+    f.members.forEach((c, k) => (c.label = ok ? Number(f.fret[k]) : -1));
+  }
+  return { samples, links: frets.length, page: canvas, coverage: expected ? found / expected : 0 };
+}
+
 function makeRng(seed) {
   let s = seed >>> 0;
   return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 2 ** 32);
@@ -208,7 +293,7 @@ const STRIPS = 1500;
 async function buildDataset() {
   const names = await fetch(PIECES + 'manifest.json', { cache: 'no-store' }).then((r) => r.json());
   const records = [];
-  const counts = [new Array(11).fill(0), new Array(11).fill(0)]; // per source
+  const counts = [0, 1, 2].map(() => new Array(11).fill(0)); // per source
   let skipped = 0, links = 0, badPages = 0;
   CROPS = Array.from({ length: 11 }, () => []);
   const rng = makeRng(7);
@@ -255,13 +340,46 @@ async function buildDataset() {
     }
     if (n % 20 === 19 || n === names.length - 1) log(`${n + 1}/${names.length} pieces, ${records.length} records, ${links} fret boxes, ${badPages} pages left out, ${skipped} ambiguous skipped`);
   }
+  const pdmx = await fetch(PDMX + 'usable_tab_pdfs.json', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : []));
+  let pdmxLinks = 0, pdmxBad = 0, pdmxPages = 0;
+  for (let n = 0; n < pdmx.length; n++) {
+    let pdf;
+    try {
+      pdf = await pdfjsLib.getDocument(PDMX + 'tab_pdfs/' + pdmx[n]).promise;
+    } catch (e) {
+      log(`PDMX ${pdmx[n]}: ${e.message}`);
+      continue;
+    }
+    // Pages in random order (first pages would be over-represented otherwise).
+    const pages = Array.from({ length: pdf.numPages }, (_, i) => i + 1);
+    for (let i = pages.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      [pages[i], pages[j]] = [pages[j], pages[i]];
+    }
+    let used = 0;
+    for (const p of pages.slice(0, PDMX_PAGES_PER_SCORE + 2)) {
+      if (used === PDMX_PAGES_PER_SCORE) break;
+      const r = await pdmxCandidates(await pdf.getPage(p), rng);
+      // No fret numbers on a TAB staff the reader found (4-string bass tab, a
+      // page of notation only, ...) or most of them not found as glyphs: leave out.
+      if (r.coverage < 0.8) { pdmxBad++; continue; }
+      pdmxLinks += r.links;
+      pdmxPages++;
+      used++;
+      // Every 10th score is held out. ml/pdmx_val.py builds validate.html's
+      // "pdmx" group from these same scores: keep this rule in step with it.
+      add(r, n % 10 === 0 ? 1 : 0, 2);
+    }
+    pdf.destroy();
+    if (n % 50 === 49 || n === pdmx.length - 1) log(`${n + 1}/${pdmx.length} PDMX scores, ${records.length} records, ${pdmxLinks} fret numbers on ${pdmxPages} pages used, ${pdmxBad} pages left out`);
+  }
   for (let n = 0; n < STRIPS; n++) {
     const r = syntheticStrip(rng);
     for (const s of r.samples) s.sp = s.staff.spacing;
     add(r, n % 10 === 0 ? 1 : 0, 1);
     if (n % 300 === 299) log(`${n + 1}/${STRIPS} canvas strips, ${records.length} records`);
   }
-  log('candidates per class (0-9, X = not a digit)\n  LilyPond: ' + counts[0].join(' ') + '\n  canvas:   ' + counts[1].join(' '));
+  log('candidates per class (0-9, X = not a digit)\n  LilyPond: ' + counts[0].join(' ') + '\n  canvas:   ' + counts[1].join(' ') + '\n  PDMX:     ' + counts[2].join(' '));
   DATA = new Float32Array(records.length * REC);
   records.forEach((r, i) => DATA.set(r, i * REC));
   await fetch('/save/ml/data/samples.bin', { method: 'POST', body: DATA.buffer });
@@ -374,7 +492,7 @@ async function train() {
   }
   const pred = Array.from(model.predict([V.grid, V.extra]).argMax(-1).dataSync());
   const tplPred = valRows.map((i) => DATA[i * REC + IN + 2]);
-  for (const [src, name] of [[0, 'LilyPond'], [1, 'canvas']]) {
+  for (const [src, name] of [[0, 'LilyPond'], [1, 'canvas'], [2, 'PDMX']]) {
     const idx = valRows.map((r, k) => k).filter((k) => DATA[valRows[k] * REC + IN + 3] === src);
     report(`net on ${name} validation`, idx.map((k) => V.labels[k]), idx.map((k) => pred[k]));
     report(`templates on ${name} validation`, idx.map((k) => V.labels[k]), idx.map((k) => tplPred[k]));

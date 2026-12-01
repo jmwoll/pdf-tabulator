@@ -18,7 +18,8 @@
 <body>
 <h1>Digit net training</h1>
 <p>Renders the generated pieces in <code>ml/data/pieces/</code> (run <code>ml/build_pieces.sh</code> first),
-labels every fret-digit candidate from LilyPond's point-and-click link rectangles, trains the
+labels every fret-digit candidate from LilyPond's point-and-click link rectangles (and, if
+<code>ml/data/pdmx/</code> is there, from the fret-number text of real MuseScore PDFs from PDMX), trains the
 digit net and saves it to <code>ml/model/digit-net.json</code>. Needs <code>ml/serve.py</code> to save files.</p>
 <div>
   <button id="build">1. Build dataset</button>

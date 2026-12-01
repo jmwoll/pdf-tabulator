@@ -12,6 +12,12 @@
       "runtimeExecutable": "python3",
       "runtimeArgs": ["ml/serve.py", "8766"],
       "port": 8766
+    },
+    {
+      "name": "ml-pdmx",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": ["ml/serve.py", "8767"],
+      "port": 8767
     }
   ]
 }
