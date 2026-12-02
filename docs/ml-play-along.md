@@ -588,3 +588,55 @@ onnxruntime-web on one thread (it recomputes 40 frames of context each time), so
 some trimming (keep intermediate results, a slimmer first layer, or WASM threads) before
 `?onsets=net` in the app is worth turning on. Training audio is 44.1 kHz; a 48 kHz
 microphone makes frames 9 % shorter, which the net hasn't seen yet.
+
+## The onset net live
+
+**What made it look slow: a measuring mistake.** The "53 ms per 93 ms of audio" above came
+from a test that fed 50-frame windows through the offline runner with a chunk size of 8,
+so every window ran 7 times. Measured properly in onnxruntime-web (one thread, as the app
+runs it): a run costs about 0.6 ms of fixed overhead plus 63 µs per input frame (1 frame:
+0.64 ms; 16: 1.1 ms; 50: 3.5 ms; 1,024: 64 ms). The net is about 1.6 M multiply-adds per
+frame, mostly the second and third convolutions (0.48 M each) and the dilated layers
+(0.44 M).
+
+**Options considered:**
+
+| | Cost on one core | Work |
+|---|---|---|
+| A. Sliding window: every 4 frames, run on 4 new + 40 context + 2 ahead | ~7 % | small; same result as offline by construction |
+| B. Streaming export: each layer keeps its last frames as explicit state, nothing recomputed | ~1.5 % | a second ONNX export with state in/out |
+| C. Slimmer first layers (pool bands sooner) | about half of A or B | retraining |
+| D. Inference in a worker (onnxruntime's proxy mode) | same | keeps the page smooth |
+| E. AudioContext at 44.1 kHz | – | the browser resamples a 48 kHz microphone to what the net was trained on |
+
+Done: **A + E**. B is the next step if slower devices (tablets) need it.
+
+**In the app** (`createOnsetStream`, `startAlong`): the net is now the default for
+play-along, loaded (and warmed up: its first run takes over a second) while the microphone
+is asked for; `?onsets=flux` or a failed load falls back to the flux detector (the status
+then says "(flux)"). Frames go through the stream: every 4 frames one run annotates them,
+and they reach the follower in order, so the follower hears a frame 2–5 frames (23–58 ms)
+after it was played, and judges an onset 3 frames later. The live stream's outputs equal the
+offline run (max difference 1e-6 over So Sick).
+
+**Measured live** (headless Chrome, the real AudioWorklet path, a recording played with
+`?listen=`, caret sampled 4× a second for 100 s against the truth):
+
+| Recording | Flux | Net |
+|---|---|---|
+| So Sick | 89 % within 1 beat | **97 %** |
+| Spanish Shadows | 69 % | **88 %** |
+| take: Gymnopédie (48 s) | 56 % | **96 %** |
+| Tears in Heaven | 74 % | 69 % |
+
+These match the offline runs. Tears in Heaven is the slow start described above (the
+extraction puts the opening pickup a bar early): over the first 100 s the net follower is
+behind for a while; over the whole recording both are about 85 %.
+
+4.3 ms per run (at most 11 ms), i.e. about 9 % of one core; in a hidden browser pane, which
+gets less CPU, 9.5 ms.
+
+**Also fixed: the caret fell behind when the page draws few frames.** It moved at most
+0.1 s worth per animation frame, so below 10 frames a second (a hidden pane draws 3.5) it
+lagged further and further behind a follower that knew the right place. Now up to 0.5 s per
+frame (its speed limit, 3× the tempo, still prevents jumps).

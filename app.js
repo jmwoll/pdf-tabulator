@@ -2368,7 +2368,9 @@ function createPlayer() {
 
   function ensureAudio() {
     if (!audio) {
-      audio = new AudioContext();
+      // 44.1 kHz whatever the device's rate (the browser resamples): the onset
+      // net was trained on frames of 512 samples at 44.1 kHz.
+      audio = new AudioContext({ sampleRate: 44100 });
       const comp = audio.createDynamicsCompressor();
       out = audio.createGain();
       out.gain.value = 0.8;
@@ -2574,6 +2576,11 @@ function createPlayer() {
     ui.status.textContent = testFile ? 'Listening to the test file…' : 'Allow the microphone…';
     const session = { nodes: [], review };
     along = session;
+    // The onset net (default; ?onsets=flux for the spectral-flux detector):
+    // loaded while the microphone is asked for; without it, flux.
+    const netReady = review || new URLSearchParams(location.search).get('onsets') === 'flux'
+      ? Promise.resolve(false)
+      : loadOnsetNet().then(() => true, (e) => (console.warn('onset net not loaded, using flux:', e), false));
     try {
       if (!tapLoaded) {
         await audio.audioWorklet.addModule(URL.createObjectURL(new Blob([TAP], { type: 'text/javascript' })));
@@ -2599,9 +2606,11 @@ function createPlayer() {
       session.nodes.push(source, tap, mute);
 
       const analyzer = createAnalyzer(audio.sampleRate);
+      const useNet = await netReady;
+      if (along !== session) return stopSession(session);
       const follower = review
         ? { onFrame() {}, beatAt: review.beatAt, state: { started: true, done: false, spb: 0.6, onsets: [], idx: -1, anchorTime: 0, shift: 0 } }
-        : createFollower(playAlongEvents(score), { bpm: bpm(), beatsPerBar: score.beatsPerBar || 4 });
+        : createFollower(playAlongEvents(score), { bpm: bpm(), beatsPerBar: score.beatsPerBar || 4, net: useNet });
       session.follower = follower;
       let samples = 0, wall = performance.now();
       // Diagnostics: keep the raw input (so a take can be replayed offline
@@ -2611,11 +2620,9 @@ function createPlayer() {
       lastTake = { chunks: session.chunks, sampleRate: audio.sampleRate };
       let nOnsets = 0, lastIdx = -1;
       const name = (m) => 'C C#D D#E F F#G G#A A#B '.substr((m % 12) * 2, 2).trim() + (Math.floor(m / 12) - 1);
-      tap.port.onmessage = (e) => {
-        session.chunks.push(e.data);
-        samples += e.data.length;
-        wall = performance.now();
-        for (const f of analyzer.push(e.data)) {
+      const hear = (f) => {
+        if (along !== session) return;
+        {
           follower.onFrame(f);
           const st = follower.state;
           for (; nOnsets < st.onsets.length; nOnsets++) {
@@ -2628,6 +2635,16 @@ function createPlayer() {
             console.log(`[along] at event ${st.idx} (beat ${ev.beat}, ${ev.midis.map(name).join('/')}) since t=${st.anchorTime.toFixed(2)}s, shift ${st.shift}, ♩≈${Math.round(60 / st.spb)}`);
           }
         }
+      };
+      // With the net, frames reach the follower once the net has seen them
+      // (a few frames later); without it, right away.
+      const feed = useNet ? createOnsetStream(hear) : { push: hear };
+      session.feed = feed;
+      tap.port.onmessage = (e) => {
+        session.chunks.push(e.data);
+        samples += e.data.length;
+        wall = performance.now();
+        for (const f of analyzer.push(e.data)) feed.push(f);
       };
       // Caret: where the follower thinks the player is (it glides by itself).
       let shown = 0;
@@ -2645,7 +2662,7 @@ function createPlayer() {
           ? 'Listening — start playing…'
           : st.done
             ? 'Done.'
-            : `Following ♩ ≈ ${Math.round(60 / st.spb)}`;
+            : `Following ♩ ≈ ${Math.round(60 / st.spb)}${useNet ? '' : ' (flux)'}`;
         if (st.done && shown >= score.playedBeats - 0.01) return stopAlong(false);
         session.frame = requestAnimationFrame(tick);
       };
@@ -2711,7 +2728,7 @@ function createPlayer() {
     load,
     stop,
     // For testing: the follower's state and the caret position while listening.
-    alongInfo: () => along && { caretBeat: pos, fileTime: along.element?.currentTime, state: along.follower?.state },
+    alongInfo: () => along && { caretBeat: pos, fileTime: along.element?.currentTime, state: along.follower?.state, net: along.feed?.stats },
     // Review a recording (ml/review.js); resolves to the session ({ element }) or null.
     review: (opts) => startAlong(opts).then(() => along),
   };
@@ -3213,7 +3230,9 @@ function createFollower(events, { bpm = 100, beatsPerBar = 4, tune = {}, net = f
   const cur = { beat: 0, t: null, behindSince: null };
   function beatAt(t) {
     const target = targetAt(t);
-    const dt = cur.t === null ? 0 : Math.min(0.1, Math.max(0, t - cur.t));
+    // (Up to 0.5 s per call: a busy or hidden page may draw only a few frames
+    // a second, and the caret must still keep up; CATCH_MAX bounds its speed.)
+    const dt = cur.t === null ? 0 : Math.min(0.5, Math.max(0, t - cur.t));
     cur.t = t;
     if (!st.started) return (cur.beat = 0);
     const v = 1 / st.spb; // beats per second
@@ -3250,7 +3269,10 @@ async function loadOnsetNet(file = ONSET_MODEL) {
   const r = await fetch(new URL(file, APP_URL));
   if (!r.ok) throw new Error(`no onset net at ${file}`);
   await loadOrt();
-  onsetNet = { file, session: await ort.InferenceSession.create(new Uint8Array(await r.arrayBuffer()), { executionProviders: ['wasm'] }) };
+  const session = await ort.InferenceSession.create(new Uint8Array(await r.arrayBuffer()), { executionProviders: ['wasm'] });
+  // The first run sets things up (over a second): do it now, not mid-song.
+  await session.run({ x: new ort.Tensor('float32', new Float32Array(50 * FB_N), [1, 50, FB_N]) });
+  onsetNet = { file, session };
   return onsetNet;
 }
 
@@ -3269,6 +3291,49 @@ async function runOnsetNet(fbs, chunk = 1024) {
     out.g.set(r.g.data.subarray(s - a, e - a), s);
   }
   return out;
+}
+
+// Live: frames get the net's output as they come in, STEP at a time (each run
+// sees up to ONSET_CONTEXT frames before and ONSET_LOOKAHEAD after them, so the
+// result is the same as offline), and are handed on in order. About 3 ms of
+// compute per 4 frames (46 ms of audio): ~0.6 ms per run plus 63 us per frame.
+function createOnsetStream(deliver, STEP = 4) {
+  const buf = []; // buf[i] is frame base + i
+  let base = 0, next = 0, busy = false;
+  const stats = { runs: 0, ms: 0, frames: 0, maxMs: 0 };
+  async function pump() {
+    if (busy) return;
+    busy = true;
+    try {
+      while (base + buf.length - next >= STEP + ONSET_LOOKAHEAD) {
+        const s = next, e = next + STEP, a = Math.max(base, s - ONSET_CONTEXT), b = e + ONSET_LOOKAHEAD;
+        const x = new Float32Array((b - a) * FB_N);
+        for (let k = a; k < b; k++) x.set(buf[k - base].fb, (k - a) * FB_N);
+        const t0 = performance.now();
+        const r = await onsetNet.session.run({ x: new ort.Tensor('float32', x, [1, b - a, FB_N]) });
+        const ms = performance.now() - t0;
+        stats.runs++;
+        stats.ms += ms;
+        stats.maxMs = Math.max(stats.maxMs, ms);
+        stats.frames += STEP;
+        for (let k = s; k < e; k++) {
+          const j = k - a;
+          const f = buf[k - base];
+          f.net = { on: r.on.data.slice(j * ONSET_P_N, (j + 1) * ONSET_P_N), fr: r.fr.data.slice(j * ONSET_P_N, (j + 1) * ONSET_P_N), g: r.g.data[j] };
+          deliver(f);
+        }
+        next = e;
+        if (next - base > 4 * ONSET_CONTEXT) {
+          const drop = next - base - ONSET_CONTEXT;
+          buf.splice(0, drop);
+          base += drop;
+        }
+      }
+    } finally {
+      busy = false;
+    }
+  }
+  return { push: (f) => (buf.push(f), pump()), stats };
 }
 
 // followOffline with the onset net. Live, the net's output for a frame exists
