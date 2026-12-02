@@ -10,10 +10,21 @@
 //    candidate inside no box is "not a digit" (class 10): stems, beams,
 //    slide lines, rests, ...
 // 3. Every 10th piece is held out for validation.
+//
+// URL options (for experiments that must not overwrite the app's net):
+//   ?tag=NAME    dataset ml/data/samples-NAME.bin, model ml/model/digit-net-NAME.json
+//   ?skip=3,...  leave these sources out of training (they are still evaluated)
 
 const PIECES = 'data/pieces/';
+const STYLED = 'data/style/out/'; // LilyPond pieces restyled after library tabs (style_chimera.py), optional
+const Q = new URLSearchParams(location.search);
+const TAG = (Q.get('tag') || '').replace(/[^\w-]/g, '');
+const SAMPLES = TAG ? `samples-${TAG}.bin` : 'samples.bin';
+const SKIP = new Set((Q.get('skip') || '').split(',').filter(Boolean).map(Number));
+const MODEL = 'digit-net' + (TAG ? '-' + TAG : '') + (SKIP.size ? '-skip' + [...SKIP].sort().join('') : '');
+const SOURCE_NAMES = ['LilyPond', 'canvas', 'PDMX', 'restyled'];
 const IN = NET_W * NET_H + 3; // grid + extra features
-const REC = IN + 4; // + label, validation flag, template prediction, source (0 LilyPond, 1 canvas, 2 PDMX)
+const REC = IN + 4; // + label, validation flag, template prediction, source (0 LilyPond, 1 canvas, 2 PDMX, 3 restyled)
 const log = (...a) => {
   const el = document.getElementById('log');
   el.textContent += a.join(' ') + '\n';
@@ -29,10 +40,10 @@ function templatePrediction(ink, box) {
   return best.score <= MAX_SCORE ? best.digit : 10;
 }
 
-async function piecePages(name) {
+async function piecePages(name, dir = PIECES) {
   const [pdfBytes, meta] = await Promise.all([
-    fetch(PIECES + name + '.pdf', { cache: 'no-store' }).then((r) => r.arrayBuffer()),
-    fetch(PIECES + name + '.json', { cache: 'no-store' }).then((r) => r.json()),
+    fetch(dir + name + '.pdf', { cache: 'no-store' }).then((r) => r.arrayBuffer()),
+    fetch(dir + name + '.json', { cache: 'no-store' }).then((r) => r.json()),
   ]);
   const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(pdfBytes) }).promise;
   return { pdf, meta };
@@ -293,7 +304,7 @@ const STRIPS = 1500;
 async function buildDataset() {
   const names = await fetch(PIECES + 'manifest.json', { cache: 'no-store' }).then((r) => r.json());
   const records = [];
-  const counts = [0, 1, 2].map(() => new Array(11).fill(0)); // per source
+  const counts = SOURCE_NAMES.map(() => new Array(11).fill(0)); // per source
   let skipped = 0, links = 0, badPages = 0;
   CROPS = Array.from({ length: 11 }, () => []);
   const rng = makeRng(7);
@@ -379,11 +390,28 @@ async function buildDataset() {
     add(r, n % 10 === 0 ? 1 : 0, 1);
     if (n % 300 === 299) log(`${n + 1}/${STRIPS} canvas strips, ${records.length} records`);
   }
-  log('candidates per class (0-9, X = not a digit)\n  LilyPond: ' + counts[0].join(' ') + '\n  canvas:   ' + counts[1].join(' ') + '\n  PDMX:     ' + counts[2].join(' '));
+  // Fourth source: LilyPond pieces whose fret digits and tab lines were redrawn
+  // in the style of real tabs from the local library (ml/style_chimera.py).
+  // Same labels as LilyPond pieces (the links carry the new glyph boxes).
+  // Each piece appears once, in one style, and none is in PIECES.
+  const styled = await fetch(STYLED + 'manifest.json', { cache: 'no-store' }).then((r) => (r.ok ? r.json() : []));
+  let styledLinks = 0, styledBad = 0;
+  for (let n = 0; n < styled.length; n++) {
+    const { pdf, meta } = await piecePages(styled[n], STYLED);
+    for (let p = 1; p <= pdf.numPages; p++) {
+      const r = await labeledCandidates(await pdf.getPage(p), meta, rng);
+      styledLinks += r.links;
+      if (r.coverage < 0.8) { styledBad++; continue; }
+      add(r, n % 10 === 0 ? 1 : 0, 3);
+    }
+    pdf.destroy();
+    if (n % 50 === 49 || n === styled.length - 1) log(`${n + 1}/${styled.length} restyled pieces, ${records.length} records, ${styledLinks} fret boxes, ${styledBad} pages left out`);
+  }
+  log('candidates per class (0-9, X = not a digit)\n' + SOURCE_NAMES.map((name, i) => `  ${(name + ':').padEnd(10)}${counts[i].join(' ')}`).join('\n'));
   DATA = new Float32Array(records.length * REC);
   records.forEach((r, i) => DATA.set(r, i * REC));
-  await fetch('/save/ml/data/samples.bin', { method: 'POST', body: DATA.buffer });
-  log(`saved ml/data/samples.bin (${(DATA.byteLength / 1e6).toFixed(1)} MB)`);
+  await fetch('/save/ml/data/' + SAMPLES, { method: 'POST', body: DATA.buffer });
+  log(`saved ml/data/${SAMPLES} (${(DATA.byteLength / 1e6).toFixed(1)} MB)`);
 }
 
 function cropOf(page, box, sp) {
@@ -406,7 +434,7 @@ function showCrops() {
 
 async function loadDataset() {
   if (DATA) return;
-  const r = await fetch('data/samples.bin', { cache: 'no-store' });
+  const r = await fetch('data/' + SAMPLES, { cache: 'no-store' });
   if (!r.ok) throw new Error('no dataset yet: build it first');
   DATA = new Float32Array(await r.arrayBuffer());
 }
@@ -461,9 +489,12 @@ async function train() {
   await loadDataset();
   const n = DATA.length / REC;
   const trainRows = [], valRows = [];
-  for (let i = 0; i < n; i++) (DATA[i * REC + IN + 1] ? valRows : trainRows).push(i);
+  for (let i = 0; i < n; i++) {
+    if (DATA[i * REC + IN + 1]) valRows.push(i);
+    else if (!SKIP.has(DATA[i * REC + IN + 3])) trainRows.push(i);
+  }
   tf.util.shuffle(trainRows);
-  log(`${trainRows.length} training records, ${valRows.length} validation records; backend ${tf.getBackend()}`);
+  log(`${trainRows.length} training records${SKIP.size ? ` (sources ${[...SKIP].map((k) => SOURCE_NAMES[k]).join(', ')} left out)` : ''}, ${valRows.length} validation records; backend ${tf.getBackend()}`);
   const T = tensors(trainRows), V = tensors(valRows);
   const model = buildModel();
   // A plain training loop rather than model.fit: fit yields to the browser
@@ -492,8 +523,9 @@ async function train() {
   }
   const pred = Array.from(model.predict([V.grid, V.extra]).argMax(-1).dataSync());
   const tplPred = valRows.map((i) => DATA[i * REC + IN + 2]);
-  for (const [src, name] of [[0, 'LilyPond'], [1, 'canvas'], [2, 'PDMX']]) {
+  for (const [src, name] of SOURCE_NAMES.entries()) {
     const idx = valRows.map((r, k) => k).filter((k) => DATA[valRows[k] * REC + IN + 3] === src);
+    if (!idx.length) continue;
     report(`net on ${name} validation`, idx.map((k) => V.labels[k]), idx.map((k) => pred[k]));
     report(`templates on ${name} validation`, idx.map((k) => V.labels[k]), idx.map((k) => tplPred[k]));
   }
@@ -517,8 +549,8 @@ async function train() {
     }
   }
   const json = JSON.stringify({ input: { w: NET_W, h: NET_H, extra: 3 }, classes: '0-9, 10 = not a digit', layers });
-  await fetch('/save/ml/model/digit-net.json', { method: 'POST', body: json });
-  log(`saved ml/model/digit-net.json (${(json.length / 1024).toFixed(0)} KB)`);
+  await fetch(`/save/ml/model/${MODEL}.json`, { method: 'POST', body: json });
+  log(`saved ml/model/${MODEL}.json (${(json.length / 1024).toFixed(0)} KB)`);
 
   // Check that the plain-JS forward pass in app.js matches TensorFlow.js.
   const f32 = (s) => new Float32Array(Uint8Array.from(atob(s), (c) => c.charCodeAt(0)).buffer);
