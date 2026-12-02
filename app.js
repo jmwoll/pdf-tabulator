@@ -2457,7 +2457,7 @@ function createPlayer() {
       session.nodes.push(source, tap, mute);
 
       const analyzer = createAnalyzer(audio.sampleRate);
-      const follower = createFollower(playAlongEvents(score), { bpm: bpm() });
+      const follower = createFollower(playAlongEvents(score), { bpm: bpm(), beatsPerBar: score.beatsPerBar || 4 });
       session.follower = follower;
       let samples = 0, wall = performance.now();
       // Diagnostics: keep the raw input (so a take can be replayed offline
@@ -2708,7 +2708,8 @@ function playAlongEvents(score) {
   return events;
 }
 
-function createFollower(events, { bpm = 100, tune = {} } = {}) {
+function createFollower(events, { bpm = 100, beatsPerBar = 4, tune = {} } = {}) {
+  const bpb = beatsPerBar;
   const st = {
     idx: -1, // the event the player is at
     anchorTime: 0, anchorBeat: 0, // its (time, beat)
@@ -2811,12 +2812,19 @@ function createFollower(events, { bpm = 100, tune = {} } = {}) {
     }
   }
 
-  // Tempo: the median of the slopes between pairs of the last matches (a
-  // wrong match or two barely moves it), kept within ±20% of the tempo the
-  // player set: a few wrong matches can make the slopes swing wildly (♩ 50 to
-  // 100), and the set tempo is the player's word on how fast they'll go.
+  // Tempo: measured as the median of the slopes between pairs of the last
+  // matches (a wrong match or two barely moves it). It starts at the tempo
+  // the player set. During a warm-up of WARM_BARS bars (counted from the
+  // first match) it follows the measurement freely, within 0.5x..2x of the
+  // set tempo, so the follower can find the real tempo and the starting
+  // point. After that it is held steady: it may change by at most ±BAR_STEP
+  // (5%) per bar of progress, however the measurement swings — the player
+  // keeps going at about the same tempo, and a stretch of doubtful matches
+  // (repeated patterns, notes without a clear onset) can't stall it.
   const spb0 = st.spb;
-  const { TEMPO_RANGE = 0.2 } = tune;
+  const { WARM_BARS = 8, BAR_STEP = 0.05 } = tune;
+  st.firstBeat = null; // beat of the first match of the current alignment
+  st.tempoBeat = null; // beat at the last tempo update
   // Position choice (decide): cost per beat of ending behind the current
   // position, and per beat beyond AHEAD_FREE past where the tempo puts the
   // player. Caret (beatAt): catch-up speed (x tempo) grows by CATCH per beat
@@ -2839,7 +2847,20 @@ function createFollower(events, { bpm = 100, tune = {} } = {}) {
     }
     if (!slopes.length) return null;
     slopes.sort((a, b) => a - b);
-    return Math.min(spb0 / (1 - TEMPO_RANGE), Math.max(spb0 / (1 + TEMPO_RANGE), slopes[slopes.length >> 1]));
+    return slopes[slopes.length >> 1];
+  }
+
+  const warm = (beat) => st.firstBeat === null || beat - st.firstBeat < WARM_BARS * bpb;
+  function updateTempo(node, measured) {
+    if (!measured) return;
+    if (warm(node.beat)) {
+      st.spb = Math.min(2 * spb0, Math.max(spb0 / 2, measured));
+    } else {
+      const bars = Math.max(0, (node.beat - (st.tempoBeat ?? node.beat)) / bpb);
+      const f = (1 + BAR_STEP) ** bars;
+      st.spb = Math.min(st.spb * f, Math.max(st.spb / f, measured));
+    }
+    if (st.tempoBeat === null || node.beat > st.tempoBeat) st.tempoBeat = node.beat;
   }
 
   function decide(onset, newSal, sal) {
@@ -2875,11 +2896,11 @@ function createFollower(events, { bpm = 100, tune = {} } = {}) {
       st.anchorTime = node.t;
       st.anchorBeat = node.beat;
     }
-    const spb = tempoOf(node);
-    if (spb) st.spb = spb;
     const chain = [];
     for (let k = node; k; k = k.prev) chain.push({ t: k.t, beat: k.beat, event: k.event, score: k.score });
     st.matches = chain.reverse();
+    st.firstBeat = st.matches[0].beat;
+    updateTempo(node, tempoOf(node));
     if (st.idx === M - 1) st.done = true;
   }
 
@@ -2946,12 +2967,13 @@ function createFollower(events, { bpm = 100, tune = {} } = {}) {
   function targetAt(t) {
     if (!st.started) return 0;
     let beat = st.anchorBeat + (t - st.anchorTime) / st.spb;
-    // Don't run far past the next note before it is heard: wait about there
-    // (the player is slower than the tempo, or pausing) rather than run
-    // ahead and have to jump back. A little way on is allowed, in case the
-    // note was missed; in silence, wait right at it.
+    // During the warm-up, don't run far past the next note before it is
+    // heard: wait about there rather than run ahead on a tempo that isn't
+    // known yet. A little way on is allowed, in case the note was missed; in
+    // silence, wait right at it. After the warm-up the player is taken to
+    // keep going at the tempo: no waiting.
     const next = events[st.idx + 1];
-    if (next) {
+    if (next && warm(st.anchorBeat)) {
       const after = events[st.idx + 2];
       const slack = after && t - st.lastSound < 0.5 ? 0.5 * (after.beat - next.beat) : 0;
       beat = Math.min(beat, next.beat + slack);
@@ -2978,7 +3000,9 @@ function createFollower(events, { bpm = 100, tune = {} } = {}) {
       cur.beat += Math.min(gap, v * Math.min(CATCH_MAX, 1 + CATCH * gap) * dt);
     } else if (gap > -BACK_AFTER_BEATS) {
       cur.behindSince = null;
-      cur.beat += v * Math.max(0, 1 + gap / WAIT) * dt; // ahead: slow down, then wait
+      // Ahead: slow down, then wait. (The target itself keeps moving at the
+      // tempo after the warm-up, so the caret only waits until it has caught up.)
+      cur.beat += v * Math.max(0, 1 + gap / WAIT) * dt;
     } else {
       cur.behindSince ??= t;
       if (t - cur.behindSince > BACK_AFTER_S) cur.beat = Math.max(target, cur.beat - v * CATCH_MAX * dt);
@@ -2993,7 +3017,7 @@ function createFollower(events, { bpm = 100, tune = {} } = {}) {
 // trace: the caret position (beat) the live display would show at each frame.
 function followOffline(score, audioBuffer, options) {
   const events = playAlongEvents(score);
-  const follower = createFollower(events, options);
+  const follower = createFollower(events, { beatsPerBar: score.beatsPerBar || 4, ...options });
   const analyzer = createAnalyzer(audioBuffer.sampleRate);
   const chans = Array.from({ length: audioBuffer.numberOfChannels }, (_, c) => audioBuffer.getChannelData(c));
   const trace = [];
