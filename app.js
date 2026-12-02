@@ -2685,7 +2685,8 @@ function createAnalyzer(sampleRate) {
 // whole history counts, one wrong or extra note can't throw it off, and after
 // a stretch of confusion the music itself pulls it back. Timing plays only a
 // small part in the alignment (a player may slow down, rush, or wait): a
-// match that would mean playing far faster than the tempo pays extra (see
+// match that would mean playing far faster than the tempo pays extra, and so
+// does one that would mean dragging far behind it while still playing (see
 // rush()). The tempo is the slope through the last matched (time, beat)
 // pairs of the best alignment. Between onsets the caret runs on at that tempo; when nothing is
 // heard any more it stops at the next expected note.
@@ -2763,12 +2764,31 @@ function createFollower(events, { bpm = 100, tune = {} } = {}) {
   // than their tempo (over 2.2x, e.g. a 3-beat chord left after 0.3 s) pays
   // for every beat they would have rushed. Slower is free: players pause and
   // hesitate. (tune: overrides for test/take_bench.js sweeps.)
-  const { FAST = 2.2, SLACK = 0.15, RUSH = 2 } = tune;
+  //
+  // The other way round: in passages that repeat with small changes, the
+  // cheapest explanation can be that every note heard is the very next one in
+  // the score — but players' notes don't all show up as onsets (ties,
+  // slurs, pull-offs, notes ringing on), so that alignment falls further and
+  // further behind a player who keeps going (a take at ♩150 was followed at
+  // ♩65). A match that means the player went much slower than their tempo
+  // (over SLOW x) while still playing (the gap is short, PAUSE s at most:
+  // a real pause is free) pays for every beat they would have dragged.
+  // Measured over the last WINDOW s of the alignment (one step is too short
+  // to tell an eighth from a quarter), as long as the player kept playing
+  // (no gap over PAUSE s between those matches: a real pause is free).
+  const { FAST = 2.2, SLACK = 0.15, RUSH = 2, SLOW = 1.5, PAUSE = 1.2, WINDOW = 2, DRAG = 1 } = tune;
   function rush(prev, t, beat) {
     if (!prev) return 0;
-    const minDt = ((beat - prev.beat) * st.spb) / FAST - SLACK;
-    const dt = t - prev.t;
-    return dt < minDt ? (RUSH * (minDt - dt)) / st.spb : 0;
+    const dt = t - prev.t, db = beat - prev.beat;
+    const minDt = (db * st.spb) / FAST - SLACK;
+    if (dt < minDt) return (RUSH * (minDt - dt)) / st.spb;
+    if (!DRAG || dt > PAUSE) return 0;
+    let back = prev;
+    for (let k = 0; k < 12 && back.prev && t - back.t < WINDOW && back.t - back.prev.t <= PAUSE; k++) back = back.prev;
+    const span = t - back.t;
+    if (span < 0.6 * WINDOW) return 0;
+    const maxSpan = (beat - back.beat) * st.spb * SLOW + SLACK;
+    return span > maxSpan ? (DRAG * (span - maxSpan)) / st.spb : 0;
   }
 
   function step(row, o, fit) {
