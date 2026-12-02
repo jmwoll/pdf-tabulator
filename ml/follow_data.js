@@ -42,6 +42,8 @@ async function followTake(pdfUrl, wavUrl, options = {}) {
     onsets: st.onsets.length,
     matches: st.matches.length,
     started: st.started,
+    onsetTimes: st.onsets.map((o) => Math.round(o.t * 1e3) / 1e3),
+    matchTimes: st.matches.map((m) => Math.round(m.t * 1e3) / 1e3),
     ms: performance.now() - t0,
   };
 }

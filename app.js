@@ -2543,7 +2543,10 @@ function createPlayer() {
 
   // Play-along: listen to the player (microphone) and follow the score.
   // For trying it out without a guitar, ?listen=<audio file URL> plays that
-  // file and listens to it instead.
+  // file and listens to it instead. review: { url, beatAt(t), onClick(beat,
+  // t), status(t, beat) } plays a recording with the caret where beatAt says
+  // (no follower; the clock is the recording's, so it can be paused and
+  // sought), and hands clicks on the page to onClick (ml/review.js).
   let along = null; // { stream, nodes, follower, ... } while listening
   const TAP = `class Tap extends AudioWorkletProcessor {
     process(inputs) {
@@ -2559,13 +2562,13 @@ function createPlayer() {
   registerProcessor('tap', Tap);`;
   let tapLoaded = false;
 
-  async function startAlong() {
+  async function startAlong(review = null) {
     halt();
     ensureAudio();
-    const testFile = new URLSearchParams(location.search).get('listen');
+    const testFile = review ? review.url : new URLSearchParams(location.search).get('listen');
     ui.along.textContent = '■ Stop';
     ui.status.textContent = testFile ? 'Listening to the test file…' : 'Allow the microphone…';
-    const session = { nodes: [] };
+    const session = { nodes: [], review };
     along = session;
     try {
       if (!tapLoaded) {
@@ -2592,7 +2595,9 @@ function createPlayer() {
       session.nodes.push(source, tap, mute);
 
       const analyzer = createAnalyzer(audio.sampleRate);
-      const follower = createFollower(playAlongEvents(score), { bpm: bpm(), beatsPerBar: score.beatsPerBar || 4 });
+      const follower = review
+        ? { onFrame() {}, beatAt: review.beatAt, state: { started: true, done: false, spb: 0.6, onsets: [], idx: -1, anchorTime: 0, shift: 0 } }
+        : createFollower(playAlongEvents(score), { bpm: bpm(), beatsPerBar: score.beatsPerBar || 4 });
       session.follower = follower;
       let samples = 0, wall = performance.now();
       // Diagnostics: keep the raw input (so a take can be replayed offline
@@ -2625,12 +2630,14 @@ function createPlayer() {
       seg = 0;
       row = null;
       const tick = () => {
-        const t = samples / audio.sampleRate + (performance.now() - wall) / 1000;
+        const t = review ? session.element.currentTime : samples / audio.sampleRate + (performance.now() - wall) / 1000;
         shown = follower.beatAt(t);
         pos = shown;
         draw(shown);
         const st = follower.state;
-        ui.status.textContent = !st.started
+        ui.status.textContent = review
+          ? review.status(t, shown)
+          : !st.started
           ? 'Listening — start playing…'
           : st.done
             ? 'Done.'
@@ -2676,7 +2683,7 @@ function createPlayer() {
   // Click a bar to play from there (from the clicked spot within the bar).
   pagesEl.addEventListener('click', (e) => {
     const pageEl = e.target.closest('.page');
-    if (!score || !pageEl || along) return; // play-along always follows from the start
+    if (!score || !pageEl || (along && !along.review)) return; // play-along always follows from the start
     const pageNo = score.pages.findIndex((p) => p.pageEl === pageEl);
     const page = score.pages[pageNo];
     const r = pageEl.getBoundingClientRect();
@@ -2688,6 +2695,7 @@ function createPlayer() {
     let k = 1;
     while (k < p.length - 1 && p[k][1] <= x) k++;
     const local = p[k - 1][0] + ((x - p[k - 1][1]) / Math.max(p[k][1] - p[k - 1][1], 1e-6)) * (p[k][0] - p[k - 1][0]);
+    if (along) return along.review.onClick(entry.start + local, along.element.currentTime);
     // Start on the note at or just before the click.
     const onsets = p.map((q) => q[0]).filter((t) => t <= local + 1e-6);
     seg = score.timeline.indexOf(entry);
@@ -2700,6 +2708,8 @@ function createPlayer() {
     stop,
     // For testing: the follower's state and the caret position while listening.
     alongInfo: () => along && { caretBeat: pos, fileTime: along.element?.currentTime, state: along.follower?.state },
+    // Review a recording (ml/review.js); resolves to the session ({ element }) or null.
+    review: (opts) => startAlong(opts).then(() => along),
   };
 }
 
@@ -3232,4 +3242,12 @@ function drawOverlay(w, h, staffs, firstBar) {
     }
   }
   return overlay;
+}
+
+// Dev tool: ?review=<name> reviews the true position of a real recording
+// (ml/review.js; needs ml/serve.py to save).
+if (new URLSearchParams(location.search).has('review')) {
+  const s = document.createElement('script');
+  s.src = 'ml/review.js';
+  document.body.appendChild(s);
 }

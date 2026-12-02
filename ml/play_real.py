@@ -12,6 +12,10 @@ cents and the shift in semitones (capo, E♭ tuning) are estimated first.
 Alignment quality: the share of aligned score events that have an onset in
 the recording within 100 ms, and the path cost.
 
+A hand review (ml/review.js: listen with the caret on the tab, click to
+correct) replaces both: its corrected positions are the truth, and only the
+stretches listened to are scored.
+
 Then the app's follower runs on the recording, once with the tempo the
 alignment found (rounded to 5, what a player would set) and once with the
 app's default (100), and is measured like the simulated takes.
@@ -235,6 +239,24 @@ def align(score, x):
 
 # --- driver -------------------------------------------------------------------
 
+def reviewed(name, lab):
+    """The label with a hand review applied (DATA/real/<name>.review.json from
+    ml/review.js), or None: the corrections replace the alignment's points
+    within 1.5 s of them, and only the stretches listened to are trusted."""
+    path = os.path.join(REAL, name + '.review.json')
+    if not os.path.exists(path):
+        return None
+    rev = json.load(open(path))
+    corr = [tuple(c) for c in rev['corrections']]
+    knots = [k for k in lab['segments'][0] if all(abs(k[0] - t) >= 1.5 for t, _ in corr)] + [list(c) for c in corr]
+    knots.sort()
+    heard = np.array(rev['heard'] or [[0, 0]], dtype=float)
+
+    def valid(t):
+        return ((t[:, None] >= heard[None, :, 0]) & (t[:, None] <= heard[None, :, 1])).any(1)
+    return dict(lab, segments=[knots]), valid
+
+
 def trusted(lab):
     """Times where the two alignments agree within a beat (DP points
     interpolated; at most 2 s from a DP point)."""
@@ -334,10 +356,15 @@ def main():
         tr = page.evaluate('([p, w, o]) => followTake(p, w, o)', ['/' + m['pdf'], '/' + os.path.relpath(os.path.join(REAL, m['name'] + '.wav'), ROOT), {'bpm': bpm}])
         if tr['events'] != lab['events']:
             return f"{m['name']}: score changed, skipped"
-        valid = trusted(lab)
+        rev = reviewed(m['name'], lab)
+        if rev:  # checked by hand
+            lab, valid = rev
+        else:  # where the two alignments agree
+            valid = trusted(lab)
         res = pb.metrics(lab, tr, valid)
         t = np.arange(lab['start'], lab['end'], 0.05)
         res['trusted'] = float(valid(t).mean()) if len(t) else 0.0
+        res['reviewed'] = bool(rev)
         res.update(name=m['name'], kind=m['kind'], bpmSet=bpm, shiftFound=tr['shift'], bpmFound=tr['bpm'], onsets=tr['onsets'], matches=tr['matches'])
         with lock:
             rows.append(res)

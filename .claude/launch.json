@@ -37,6 +37,15 @@
         "8768"
       ],
       "port": 8768
+    },
+    {
+      "name": "ml-review",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "ml/serve.py",
+        "8769"
+      ],
+      "port": 8769
     }
   ]
 }

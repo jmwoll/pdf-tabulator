@@ -173,3 +173,17 @@ Recordings, manifest and labels stay in `ml/data/` (not committed).
 ```bash
 ml/.venv/bin/python ml/play_real.py [--only name,...] [--realign]
 ```
+
+### Hand review of real labels: `review.js`
+
+`python3 ml/serve.py 8769`, then open `http://localhost:8769/index.html?review=<name>` (a name from the
+manifest). The recording plays with the caret at the automatic truth; click where the player really is to
+correct it (Space play/pause, ←/→ 5 s, Backspace undo), Save writes `ml/data/play/real/<name>.review.json`.
+`play_real.py` and `play_calibrate.py` use a saved review instead of the automatic alignments.
+
+### Calibrating the simulation: `play_calibrate.py`
+
+Renders simulated takes of the same pieces as the real recordings (their tempo and tuning) and compares
+real and simulated: share of unmatched onsets, onsets per score event, and the follower's accuracy.
+`--level`, `--takes`, `--tag`, `--only take|video`, `--set '{"room": [0.4, 0.9]}'` (level overrides).
+The levels and what each rate means are documented at `LEVELS` in `play_render.py`.

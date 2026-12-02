@@ -450,3 +450,65 @@ whose onsets are 35–39 % unmatched.
 For the ML follower this means: train with extraction errors in the score (empty and split
 bars, missed or extra repeats) and with real-sounding audio, and judge it on these
 recordings, not only on simulated takes.
+
+## Making the simulated takes realistic
+
+The real recordings showed the simulated takes were far too easy (92 % within 1 beat for a
+"natural" player, against 66–82 % on real recordings). Two things were missing.
+
+**1. What is played is not what was extracted.** A real player plays the true music, and
+the follower gets the extracted score. The simulation used to play the extracted score
+exactly. Now, at the rates `validate.html` measures for real tabs (about 83 % note recall,
+85–94 % precision, rhythm about 75 % right): 20 % of events come with a note the score
+lacks, 8 % of score notes aren't played, 30 % of bars have a different true rhythm (the
+events move within the bar; the truth still says which score event the player is at),
+5 % of notes are at another pitch than the score says. In 35 % of takes the player plays
+percussively: hits on the backbeat, like the X dead notes fingerstyle tabs print, which
+the extraction doesn't read.
+
+**2. A guitar makes more than notes.** Per-string detuning, squeaks when the hand moves 4+
+frets (50 %) and now and then otherwise, thumps when a ringing string is damped, fret
+buzz, open strings ringing along with notes of their pitch class, percussive ghost hits
+(muted strums, body taps), more uneven dynamics (louder bass), more legato in fast
+passages, and a few notes tried before the piece starts.
+
+Real recordings differ a lot in how much happens besides the score (2–44 % of detected
+onsets unmatched), so every simulated take gets its own factor ×0.5…×3 on those rates.
+
+**Calibration** (`ml/play_calibrate.py`): simulated takes of the same pieces as the 16 real
+recordings, at their tempo and tuning, followed by the same follower:
+
+| | Unmatched onsets (real / simulated) | Onsets per score event | Within 1 beat |
+|---|---|---|---|
+| before, takes | 17 % / 3 % | 1.11 / 0.97 | 82 % / 99 % |
+| before, videos | 17 % / 1 % | 0.99 / 0.93 | 66 % / 98 % |
+| now, takes | 17 % / 14 % | 1.11 / 1.13 | 82 % / 71 % |
+| now, videos | 17 % / 10 % | 0.99 / 0.97 | 66 % / 85 % |
+
+Onsets per event now match; unmatched onsets nearly. Per group the follower's accuracy
+is off in opposite directions (simulated takes a bit harder than yours, simulated videos
+easier than the real ones); heavy reverb (as in produced videos) lowers the videos' 85 %
+to 82 % but doesn't explain the rest. That needs listening, and the real labels checked
+by hand (below), not more guessing.
+
+**The simulated benchmark again** (the same 218 PDFs, extraction with the bar fix, takes
+rendered anew; `ml/data/play/bench-v2.tsv`):
+
+| Level | Within 1 beat (before → now) | > 4 beats off | Median error (beats) | Lock-on |
+|---|---|---|---|---|
+| clean | 96 → 96 % | 1 → 1 % | 0.04 | 0.8 s |
+| natural | 92 → **66 %** | 3 → 17 % | 0.07 → 0.35 | 1.0 → 2.0 s |
+| hard | 70 → **39 %** | 15 → 38 % | 0.21 → 1.60 | 1.3 → 4.3 s |
+
+"Natural" now lands where the real recordings are, so this benchmark (and later the
+training data) is a fair test. It also leaves much more for an ML follower to win than the
+old one suggested.
+
+## Checking the real labels by hand
+
+`ml/review.js` (open `index.html?review=<name>` from `ml/serve.py`): the recording plays
+with the caret where the automatic alignment says the player is. Clicking where the player
+really is adds a correction (the alignment's points within 1.5 s give way); Save writes
+`ml/data/play/real/<name>.review.json`. `play_real.py` and `play_calibrate.py` then use the
+corrected positions as the truth and score only the stretches listened to. Suggested first:
+So Sick, Tears in Heaven, Numb, and two of your takes.
