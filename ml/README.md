@@ -187,3 +187,19 @@ Renders simulated takes of the same pieces as the real recordings (their tempo a
 real and simulated: share of unmatched onsets, onsets per score event, and the follower's accuracy.
 `--level`, `--takes`, `--tag`, `--only take|video`, `--set '{"room": [0.4, 0.9]}'` (level overrides).
 The levels and what each rate means are documented at `LEVELS` in `play_render.py`.
+
+## Onset net (play-along)
+
+A small net that hears note onsets and pitches for the play-along follower, trained on simulated takes
+(details and results: `docs/ml-play-along.md`, "Plan step 2").
+
+```bash
+ml/.venv/bin/python ml/play_bench.py scores --sets pdmx_train,lily_train,lily2   # training pieces (not in the benchmark)
+ml/.venv/bin/python ml/onset_data.py --takes 2       # simulated takes -> ml/data/play/onset/*.npz (features + labels)
+ml/.venv/bin/python ml/onset_train.py --steps 20000  # -> ml/model/onset-net.onnx (+ .json with held-out scores)
+ml/.venv/bin/python ml/play_bench.py bench --net --tag net   # simulated benchmark with the net
+ml/.venv/bin/python ml/play_real.py --net                    # real recordings with the net
+```
+
+`ml/onset_features.py` computes the net's input exactly as the app's analyzer does (`f.fb`). In the page,
+`followOfflineNet(score, audioBuffer, options)` runs the follower with the net (`followTake(..., { net: true })`).

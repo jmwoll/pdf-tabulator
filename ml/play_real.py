@@ -282,6 +282,7 @@ def main():
     ap.add_argument('--only', default='')
     ap.add_argument('--realign', action='store_true')
     ap.add_argument('--workers', type=int, default=4)
+    ap.add_argument('--net', action='store_true', help='the follower with the onset net')
     a = ap.parse_args()
     items = json.load(open(os.path.join(REAL, 'manifest.json')))
     if a.only:
@@ -353,7 +354,7 @@ def main():
 
     def follow(page, job):
         m, lab, bpm = job
-        tr = page.evaluate('([p, w, o]) => followTake(p, w, o)', ['/' + m['pdf'], '/' + os.path.relpath(os.path.join(REAL, m['name'] + '.wav'), ROOT), {'bpm': bpm}])
+        tr = page.evaluate('([p, w, o]) => followTake(p, w, o)', ['/' + m['pdf'], '/' + os.path.relpath(os.path.join(REAL, m['name'] + '.wav'), ROOT), {'bpm': bpm, 'net': a.net}])
         if tr['events'] != lab['events']:
             return f"{m['name']}: score changed, skipped"
         rev = reviewed(m['name'], lab)
@@ -379,7 +380,7 @@ def main():
               f"{lab['shift']:>4}/{r['shiftFound']:<4}{lab['tempo']:>7.0f}{r['bpmSet']:>6}"
               f"{r['meanErr']:>9.2f}{r['medErr']:>8.2f}{r['within1']:>9.0%}{r['lost4']:>8.0%}{r['lock']:>8.1f}{r['jumps']:>6}"
               f"{r['matches'] / max(1, r['onsets']):>9.0%}")
-    json.dump(rows, open(os.path.join(REAL, 'results.json'), 'w'), indent=1)
+    json.dump(rows, open(os.path.join(REAL, 'results-net.json' if a.net else 'results.json'), 'w'), indent=1)
 
 
 if __name__ == '__main__':

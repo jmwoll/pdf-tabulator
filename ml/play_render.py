@@ -371,6 +371,7 @@ def render(perf, lv, rng):
         secs = played[j][3] * (rng.uniform(1.0, 1.5) if not let_ring else 1e9)
         ends[j] = min(tn + min(secs, 5.0), nxt - 0.005)
         next_on[s] = tn
+    perf['sounding'] = [(p[0], p[1], e, p[5]) for p, e in zip(played, ends)]  # (onset, midi, end, soft): the labels
     def add(y, t0):
         i0 = int(max(0, t0) * SR)
         m = min(len(y), n - i0)

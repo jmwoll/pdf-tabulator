@@ -52,6 +52,11 @@ def pdfs_of(name, limit):
     elif name == 'lily':
         out = sorted(glob.glob(os.path.join(ROOT, 'ml/data/pieces/*.pdf')))
         random.Random(1).shuffle(out)
+    # Training sets (ml/onset_data.py): everything the benchmark doesn't use.
+    elif name in ('pdmx_train', 'lily_train'):
+        return pdfs_of(name[:-6], 0)[80:]
+    elif name == 'lily2':
+        out = sorted(glob.glob(os.path.join(ROOT, 'ml/data/lily_rhythm/*.pdf')))
     else:
         raise SystemExit(f'unknown set {name}')
     return [rel(p) for p in out[: limit or None]]
@@ -247,7 +252,10 @@ def cmd_bench(a):
                 tr = json.load(open(tr_path))
             else:
                 wav = '/' + os.path.relpath(os.path.splitext(path)[0] + '.wav', ROOT)
-                tr = page.evaluate('([p, w, o]) => followTake(p, w, o)', ['/' + pdf, wav, {'bpm': lab['bpm_set'], 'tune': tune}])
+                opts = {'bpm': lab['bpm_set'], 'tune': tune, 'net': a.net}
+                if a.model:
+                    opts['model'] = a.model
+                tr = page.evaluate('([p, w, o]) => followTake(p, w, o)', ['/' + pdf, wav, opts])
                 with open(tr_path, 'w') as f:
                     json.dump(tr, f)
             if tr['events'] != lab['events']:
@@ -307,6 +315,8 @@ def main():
     b.add_argument('--limit', type=int, default=0)
     b.add_argument('--match', default='')
     b.add_argument('--force', action='store_true', help='rerun takes that have a trace already')
+    b.add_argument('--net', action='store_true', help='the follower with the onset net (ml/model/onset-net.onnx)')
+    b.add_argument('--model', default='', help='another onset net (.onnx path) for --net')
     b.add_argument('--workers', type=int, default=6)
     a = ap.parse_args()
     {'scores': cmd_scores, 'bench': cmd_bench}[a.cmd](a)

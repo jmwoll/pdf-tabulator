@@ -1735,6 +1735,20 @@ let rhythmNet = null; // { session } once the ONNX model is loaded
 const RHYTHM_MODEL = 'ml/model/rhythm-net.onnx';
 const ORT_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/';
 
+// onnxruntime-web (WebAssembly), loaded only when there is a model to run.
+async function loadOrt() {
+  if (typeof ort === 'undefined') {
+    await new Promise((res, rej) => {
+      const s = document.createElement('script');
+      s.src = ORT_CDN + 'ort.min.js';
+      s.onload = res;
+      s.onerror = () => rej(new Error('could not load onnxruntime-web'));
+      document.head.appendChild(s);
+    });
+  }
+  ort.env.wasm.wasmPaths = ORT_CDN;
+}
+
 const rhythmNetReady = (async () => {
   if (new URLSearchParams(location.search).get('rhythm') === 'off') return;
   try {
@@ -1743,17 +1757,7 @@ const rhythmNetReady = (async () => {
     const r = await fetch(new URL(file, document.currentScript?.src || location.href));
     if (!r.ok) return;
     const model = new Uint8Array(await r.arrayBuffer());
-    // onnxruntime-web (WebAssembly), loaded only when there is a model.
-    if (typeof ort === 'undefined') {
-      await new Promise((res, rej) => {
-        const s = document.createElement('script');
-        s.src = ORT_CDN + 'ort.min.js';
-        s.onload = res;
-        s.onerror = () => rej(new Error('could not load onnxruntime-web'));
-        document.head.appendChild(s);
-      });
-    }
-    ort.env.wasm.wasmPaths = ORT_CDN;
+    await loadOrt();
     rhythmNet = { session: await ort.InferenceSession.create(model, { executionProviders: ['wasm'] }) };
   } catch (e) {
     console.warn('rhythm net not loaded:', e);
@@ -2726,6 +2730,7 @@ function createPlayer() {
 //   - rms: loudness, to tell playing from silence.
 
 const LISTEN_N = 4096, LISTEN_HOP = 512;
+const FB_LO = 38, FB_N = 124; // onset-net bands: MIDI 38 up, two per semitone
 
 function fft(re, im) {
   const n = re.length;
@@ -2766,6 +2771,25 @@ function createAnalyzer(sampleRate) {
   for (let k = lo; k <= hi; k++) binMidi[k] = Math.round(69 + 12 * Math.log2((k * sampleRate) / N / 440));
   const HARM = [0, 12, 19, 24, 28, 31]; // semitones to harmonics 1..6
   const frames = [];
+  // Bands for the onset net (ml/onset_features.py computes the same): FB_N
+  // bands, two per semitone from MIDI 38, each a triangle in cents over the
+  // FFT bins (at least as wide as the bins are there), normalized to sum 1.
+  const fbBands = [];
+  for (let b = 0; b < FB_N; b++) {
+    const fc = 440 * 2 ** ((FB_LO + b / 2 - 69) / 12);
+    const ks = [], ws = [];
+    for (let k = lo; k <= hi; k++) {
+      const f = (k * sampleRate) / N;
+      const d = Math.abs(1200 * Math.log2(f / fc));
+      const width = Math.max(50, 1200 * Math.log2((f + sampleRate / N) / f));
+      if (d < width) {
+        ks.push(k);
+        ws.push(1 - d / width);
+      }
+    }
+    const sum = ws.reduce((x, y) => x + y, 0) || 1;
+    fbBands.push({ ks, ws: ws.map((w) => w / sum) });
+  }
 
   function frame() {
     for (let i = 0; i < N; i++) {
@@ -2777,9 +2801,11 @@ function createAnalyzer(sampleRate) {
     fft(re, im);
     const log = new Float32Array(N / 2);
     const semis = new Float32Array(128);
+    const mags = new Float64Array(hi + 1);
     let flux = 0;
     for (let k = lo; k <= hi; k++) {
       const mag = Math.hypot(re[k], im[k]);
+      mags[k] = mag;
       log[k] = Math.log1p(100 * mag);
       if (prevLog) flux += Math.max(0, log[k] - prevLog[k]);
       const m = binMidi[k];
@@ -2792,8 +2818,15 @@ function createAnalyzer(sampleRate) {
       for (let h = 0; h < HARM.length; h++) if (m + HARM[h] < 128) s += semis[m + HARM[h]] * 0.8 ** h;
       sal[m] = s;
     }
+    const fb = new Float32Array(FB_N);
+    for (let b = 0; b < FB_N; b++) {
+      const { ks, ws } = fbBands[b];
+      let v = 0;
+      for (let i = 0; i < ks.length; i++) v += ws[i] * mags[ks[i]];
+      fb[b] = Math.log1p(100 * v);
+    }
     // Frame time: the center of the window.
-    frames.push({ t: (total - N / 2) / sampleRate, flux, rms: Math.sqrt(energy / HOP), sal });
+    frames.push({ t: (total - N / 2) / sampleRate, flux, rms: Math.sqrt(energy / HOP), sal, fb });
   }
 
   // Feed samples; returns the frames completed by them.
@@ -2853,7 +2886,7 @@ function playAlongEvents(score) {
   return events;
 }
 
-function createFollower(events, { bpm = 100, beatsPerBar = 4, tune = {} } = {}) {
+function createFollower(events, { bpm = 100, beatsPerBar = 4, tune = {}, net = false } = {}) {
   const bpb = beatsPerBar;
   const st = {
     idx: -1, // the event the player is at
@@ -2885,6 +2918,13 @@ function createFollower(events, { bpm = 100, beatsPerBar = 4, tune = {} } = {}) 
     }
     const v = (k) => (k >= 0 && k < 128 ? Math.max(newSal[k] / maxNew, (0.35 * sal[k]) / max) : 0);
     return Float32Array.from({ length: 128 }, (_, m) => Math.min(1, Math.max(v(m), 0.5 * v(m - 12), 0.5 * v(m + 12)) * 1.5));
+  }
+  // With the onset net (net: frames carry f.net = { on, fr, g }): its
+  // probabilities are the evidence as they are, a note just started (on) or
+  // still sounding (fr, a little credit), octave slips half.
+  function netFit(newOn, fr) {
+    const v = (k) => (k >= 0 && k < 128 ? Math.max(newOn[k], 0.35 * fr[k]) : 0);
+    return Float32Array.from({ length: 128 }, (_, m) => Math.min(1, Math.max(v(m), 0.5 * v(m - 12), 0.5 * v(m + 12))));
   }
   const pitchMatch = (fit, midis, shift) => {
     let sum = 0;
@@ -2922,7 +2962,10 @@ function createFollower(events, { bpm = 100, beatsPerBar = 4, tune = {} } = {}) 
   // Measured over the last WINDOW s of the alignment (one step is too short
   // to tell an eighth from a quarter), as long as the player kept playing
   // (no gap over PAUSE s between those matches: a real pause is free).
-  const { FAST = 2.2, SLACK = 0.15, RUSH = 2, SLOW = 1.5, PAUSE = 1.2, WINDOW = 2, DRAG = 1 } = tune;
+  // With the onset net the evidence is good enough to let the alignment move
+  // on: no drag penalty (it kept the follower stuck behind after a wrong early
+  // tempo, e.g. a pickup extracted a bar too long), and see AHEAD below.
+  const { FAST = 2.2, SLACK = 0.15, RUSH = 2, SLOW = 1.5, PAUSE = 1.2, WINDOW = 2, DRAG = net ? 0 : 1 } = tune;
   function rush(prev, t, beat) {
     if (!prev) return 0;
     const dt = t - prev.t, db = beat - prev.beat;
@@ -2976,7 +3019,7 @@ function createFollower(events, { bpm = 100, beatsPerBar = 4, tune = {} } = {}) 
   // behind, up to CATCH_MAX; ahead by WAIT beats it stops; it goes back only
   // after being over BACK_AFTER_BEATS ahead for BACK_AFTER_S seconds.
   const {
-    BACK = 0.3, AHEAD = 0.2, AHEAD_FREE = 2,
+    BACK = 0.3, AHEAD = net ? 0.02 : 0.2, AHEAD_FREE = 2, // (net: jumping ahead is cheap)
     CATCH = 2, CATCH_MAX = 3, WAIT = 0.5, BACK_AFTER_BEATS = 2, BACK_AFTER_S = 1.5,
   } = tune;
   function tempoOf(node) {
@@ -3011,7 +3054,7 @@ function createFollower(events, { bpm = 100, beatsPerBar = 4, tune = {} } = {}) 
   function decide(onset, newSal, sal) {
     if (onset.t < 0.25) return; // opening the microphone can pop
     let bestRow = null, bestJ = 0, bestVal = -Infinity;
-    const fit = pitchFit(newSal, sal);
+    const fit = net ? netFit(newSal, sal) : pitchFit(newSal, sal);
     // Players move forward, steadily. Once following, an alignment that ends
     // behind the current position, or far beyond where the tempo says the
     // player can be by now, has to win by a margin that grows with the
@@ -3049,7 +3092,42 @@ function createFollower(events, { bpm = 100, beatsPerBar = 4, tune = {} } = {}) 
     if (st.idx === M - 1) st.done = true;
   }
 
+  // Onsets from the net: a peak of g over NET_THR (50 ms apart at least),
+  // judged NET_WAIT frames later: the pitches that started around it (on, the
+  // largest over the frame before to the frame after) and that sound (fr, two
+  // frames on).
+  const { NET_THR = 0.5, NET_WAIT = 3 } = tune;
+  function netFrame(f) {
+    frameNo++;
+    hist.push(f);
+    if (hist.length > 32) hist.shift();
+    if (f.rms > GATE) st.lastSound = f.t;
+    if (hist.length >= 3) {
+      const [a, b, c] = hist.slice(-3);
+      if (b.net.g > NET_THR && b.net.g >= a.net.g && b.net.g > c.net.g && b.t - lastOnset > 0.05) {
+        lastOnset = b.t;
+        const o = { t: b.t, frame: frameNo - 1, flux: b.net.g };
+        st.onsets.push(o);
+        pending.push(o);
+      }
+    }
+    while (pending.length && frameNo - pending[0].frame >= NET_WAIT) {
+      const o = pending.shift();
+      const i = hist.findIndex((h) => h.t >= o.t);
+      if (i < 0) continue;
+      const newOn = new Float32Array(128), fr = new Float32Array(128);
+      for (let j = Math.max(0, i - 1); j <= Math.min(hist.length - 1, i + 1); j++) {
+        for (let p = 0; p < ONSET_P_N; p++) newOn[ONSET_P_LO + p] = Math.max(newOn[ONSET_P_LO + p], hist[j].net.on[p]);
+      }
+      const later = hist[Math.min(hist.length - 1, i + 2)];
+      for (let p = 0; p < ONSET_P_N; p++) fr[ONSET_P_LO + p] = later.net.fr[p];
+      o.newSal = newOn; o.sal = fr; // (kept for offline analysis)
+      if (!st.done) decide(o, newOn, fr);
+    }
+  }
+
   function onFrame(f) {
+    if (net) return netFrame(f);
     frameNo++;
     hist.push(f);
     if (hist.length > 32) hist.shift();
@@ -3156,6 +3234,73 @@ function createFollower(events, { bpm = 100, beatsPerBar = 4, tune = {} } = {}) 
   }
 
   return { onFrame, beatAt, targetAt, state: st };
+}
+
+// ---------------------------------------------------------------------------
+// The onset net (ml/onset_train.py): from the analyzer's bands (f.fb), per
+// frame: a note of each pitch starts (on), sounds (fr), some note starts (g).
+// It looks ONSET_LOOKAHEAD frames ahead. Loaded on demand (?onsets=net, or
+// followOfflineNet).
+const ONSET_MODEL = 'ml/model/onset-net.onnx';
+const APP_URL = document.currentScript?.src || location.href; // model paths are relative to app.js
+const ONSET_P_LO = 36, ONSET_P_N = 60, ONSET_LOOKAHEAD = 2, ONSET_CONTEXT = 40;
+let onsetNet = null;
+async function loadOnsetNet(file = ONSET_MODEL) {
+  if (onsetNet?.file === file) return onsetNet;
+  const r = await fetch(new URL(file, APP_URL));
+  if (!r.ok) throw new Error(`no onset net at ${file}`);
+  await loadOrt();
+  onsetNet = { file, session: await ort.InferenceSession.create(new Uint8Array(await r.arrayBuffer()), { executionProviders: ['wasm'] }) };
+  return onsetNet;
+}
+
+// The net over a list of band frames, in chunks (each with ONSET_CONTEXT
+// frames before it and ONSET_LOOKAHEAD after: the same as one long run).
+// Returns { on, fr: Float32Array(T * ONSET_P_N), g: Float32Array(T) }.
+async function runOnsetNet(fbs, chunk = 1024) {
+  const T = fbs.length, out = { on: new Float32Array(T * ONSET_P_N), fr: new Float32Array(T * ONSET_P_N), g: new Float32Array(T) };
+  for (let s = 0; s < T; s += chunk) {
+    const e = Math.min(T, s + chunk), a = Math.max(0, s - ONSET_CONTEXT), b = Math.min(T, e + ONSET_LOOKAHEAD);
+    const x = new Float32Array((b - a) * FB_N);
+    for (let k = a; k < b; k++) x.set(fbs[k], (k - a) * FB_N);
+    const r = await onsetNet.session.run({ x: new ort.Tensor('float32', x, [1, b - a, FB_N]) });
+    out.on.set(r.on.data.subarray((s - a) * ONSET_P_N, (e - a) * ONSET_P_N), s * ONSET_P_N);
+    out.fr.set(r.fr.data.subarray((s - a) * ONSET_P_N, (e - a) * ONSET_P_N), s * ONSET_P_N);
+    out.g.set(r.g.data.subarray(s - a, e - a), s);
+  }
+  return out;
+}
+
+// followOffline with the onset net. Live, the net's output for a frame exists
+// only once ONSET_LOOKAHEAD more frames have come in, so the follower gets
+// each frame that much later here too.
+async function followOfflineNet(score, audioBuffer, options = {}) {
+  await loadOnsetNet(options.model);
+  const events = playAlongEvents(score);
+  const follower = createFollower(events, { beatsPerBar: score.beatsPerBar || 4, ...options, net: true });
+  const analyzer = createAnalyzer(audioBuffer.sampleRate);
+  const chans = Array.from({ length: audioBuffer.numberOfChannels }, (_, c) => audioBuffer.getChannelData(c));
+  const frames = [], nows = [];
+  const BLOCK = 128;
+  for (let i = 0; i < chans[0].length; i += BLOCK) {
+    const n = Math.min(BLOCK, chans[0].length - i);
+    const mono = new Float32Array(n);
+    for (const ch of chans) for (let k = 0; k < n; k++) mono[k] += ch[i + k] / chans.length;
+    for (const f of analyzer.push(mono)) {
+      frames.push(f);
+      nows.push((i + n) / audioBuffer.sampleRate);
+    }
+  }
+  const o = await runOnsetNet(frames.map((f) => f.fb));
+  const trace = [];
+  for (let k = 0; k < frames.length; k++) {
+    const f = frames[k];
+    f.net = { on: o.on.subarray(k * ONSET_P_N, (k + 1) * ONSET_P_N), fr: o.fr.subarray(k * ONSET_P_N, (k + 1) * ONSET_P_N), g: o.g[k] };
+    follower.onFrame(f);
+    const now = nows[Math.min(frames.length - 1, k + ONSET_LOOKAHEAD)];
+    trace.push({ t: now, beat: follower.beatAt(now) });
+  }
+  return { events, follower, trace, net: o };
 }
 
 // Runs the whole follower on decoded audio, faster than real time (testing).

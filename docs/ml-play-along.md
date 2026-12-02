@@ -512,3 +512,79 @@ really is adds a correction (the alignment's points within 1.5 s give way); Save
 `ml/data/play/real/<name>.review.json`. `play_real.py` and `play_calibrate.py` then use the
 corrected positions as the truth and score only the stretches listened to. Suggested first:
 So Sick, Tears in Heaven, Numb, and two of your takes.
+
+## Plan step 2: the onset net inside the current follower
+
+The deciding experiment: does a net trained only on simulated takes hear real guitars
+better than the hand-written detector?
+
+**The net** (`ml/onset_train.py`, `ml/model/onset-net.onnx`, 670k parameters, 2.7 MB): input
+124 log-frequency bands (two per semitone from MIDI 38) that the app's analyzer now computes
+for every 11.6 ms frame (`createAnalyzer`, `f.fb`; the same in `ml/onset_features.py`,
+within 0.003). Three 2-D convolutions over (band, frame), pooled over bands, then causal
+dilated 1-D convolutions over frames. It looks 2 frames (23 ms) ahead and about 0.4 s back.
+Per frame: a note of each pitch (MIDI 36–95) starts (`on`), sounds (`fr`), some note starts
+(`g`). Squeaks, thumps, buzz, percussive hits and sympathetic strings are in the training
+audio but not in the labels. Input gain varies by −30…+20 dB in training.
+
+**Data** (`ml/onset_data.py`): 1,888 simulated takes (two per piece, clean/natural/hard
+15/55/30 %) of the 949 pieces the benchmark doesn't use (329 PDMX tab scores, 620 generated
+LilyPond pieces), 28.5 h, stored as features and labels. 20,000 steps on the laptop GPU
+(32 min). Held-out simulated takes: onset F1 0.87 (precision 0.91, recall 0.83), note
+(pitch and time) F1 0.70.
+
+**In the follower** (`createFollower(..., { net: true })`, `followOfflineNet`): onsets are
+peaks of `g` over 0.5 (50 ms apart), judged 3 frames later instead of 7, with `on` (and a
+little credit for `fr`) as the pitch evidence instead of the harmonic sums. With the net the
+follower may jump ahead cheaply (`AHEAD` 0.02 instead of 0.2) and has no drag penalty: its
+evidence is good enough, and those rules kept it stuck behind after a wrong early tempo
+(Tears in Heaven: the extraction puts the opening pickup a bar before the first downbeat,
+the follower estimated twice the tempo and sat at beat 7 for 60 s). The same relaxation
+makes the flux follower slightly *worse* (72 → 70 %), so it belongs with the net.
+
+**Onsets** on the benchmark's simulated natural takes (true onsets known, within 50 ms):
+flux precision 84 %, recall 72 %, F1 77 %; net 94 %, 90 %, **92 %**.
+
+**Simulated benchmark** (`bench-net2.tsv`, same takes as `bench-v2.tsv`):
+
+| Level | Within 1 beat: flux → net | > 4 beats off | Median error (beats) | Caret jumps / min |
+|---|---|---|---|---|
+| clean | 96 → 99 % | 1 → 0 % | 0.04 → 0.01 | 0.1 → 0.0 |
+| natural | 66 → **94 %** | 17 → 1 % | 0.35 → 0.11 | 2.0 → 0.4 |
+| hard | 39 → **66 %** | 38 → 20 % | 1.60 → 0.30 | 3.1 → 1.1 |
+
+**Real recordings** (the decisive test; the net never heard a real guitar):
+
+| Recording | Flux | Net |
+|---|---|---|
+| take: Wonderful Tonight | 99 % | 99 % |
+| take: Oktober / Oktober 2 | 91 / 87 % | **100** / 87 % |
+| take: Gymnopédie / Gymnopédie 2 | 55 / 70 % | **96 / 87 %** |
+| take: Un día de noviembre | 89 % | 60 % |
+| So Sick | 81 % | **98 %** |
+| Numb | 30 % | **78 %** |
+| Tears in Heaven | 86 % | 85 % |
+| Wish You Were Here | 85 % | 74 % |
+| Midnight Groove | 62 % | **94 %** |
+| Blackwood Lullaby | 65 % | **87 %** |
+| Blues Escape | 64 % | 51 % |
+| Case of Gone | 74 % | **90 %** |
+| Spanish Shadows | 46 % | **87 %** |
+| Hurt (other arrangement) | 62 % | 62 % |
+| **Takes / videos / all** | **82 / 66 / 72 %** | **88 / 81 / 83 %** |
+
+More than 4 beats off: 11 → 7 % of the time. So yes: trained on simulated takes only, the
+net transfers to real recordings, and the follower gets clearly better, most on the videos
+where the flux detector struggled (dense fingerstyle, percussion, legato).
+
+Still worse with the net: Un día (60 %), Wish You Were Here (74 %), Blues Escape (51 %).
+In all three the alignment again loses the place early or locks to double tempo; the net's
+pitch evidence there looks right. That is the hand-written decision layer (tempo estimate,
+when to trust a jump) — what the tracker (plan step 3) is meant to replace.
+
+**Not done yet: live use.** The net runs only offline (`followOfflineNet`, benchmarks). Live,
+it has to run in chunks as audio comes in: about 53 ms of compute per 93 ms of audio in
+onnxruntime-web on one thread (it recomputes 40 frames of context each time), so it needs
+some trimming (keep intermediate results, a slimmer first layer, or WASM threads) before
+`?onsets=net` in the app is worth turning on. Training audio is 44.1 kHz; a 48 kHz
+microphone makes frames 9 % shorter, which the net hasn't seen yet.

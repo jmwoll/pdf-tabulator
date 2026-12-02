@@ -4,7 +4,8 @@
 //   (repeats played out): notes [onset beat, duration beats, midi, string, fret],
 //   bars [start beat, length beats] in playing order.
 // followTake(pdf, wav, options): runs the app's follower (createFollower, via
-//   followOffline) on a recorded or rendered take and returns the caret trace.
+//   followOffline, or followOfflineNet with options.net) on a recorded or
+//   rendered take and returns the caret trace.
 
 async function openPdf(url) {
   if (openPdf.url === url) return lastScore;
@@ -31,7 +32,8 @@ async function followTake(pdfUrl, wavUrl, options = {}) {
   const ac = new OfflineAudioContext(1, 1, 44100);
   const buf = await ac.decodeAudioData(await (await fetch(wavUrl)).arrayBuffer());
   const t0 = performance.now();
-  const r = followOffline(s, buf, options);
+  // options.net: with the onset net (options.model: another .onnx file).
+  const r = options.net ? await followOfflineNet(s, buf, options) : followOffline(s, buf, options);
   const st = r.follower.state;
   return {
     t: r.trace.map((p) => Math.round(p.t * 1e4) / 1e4),
