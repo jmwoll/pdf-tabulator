@@ -45,6 +45,7 @@ async function loadPdf(file) {
   filenameEl.textContent = file.name;
   loader.open = false;
   const pages = [];
+  const pageTexts = []; // text items per page, for capo / tuning marks
   for (let n = 1; n <= pdf.numPages; n++) {
     const page = await pdf.getPage(n);
     const viewport = page.getViewport({ scale: RENDER_SCALE });
@@ -61,7 +62,9 @@ async function loadPdf(file) {
 
     const ink = binarize(ctx.getImageData(0, 0, canvas.width, canvas.height));
     const staffs = detectStaffs(ink);
-    analyzeStaffs(ink, staffs, textFretsOn || musicGlyphsOn ? await pageTextItems(page, viewport) : null);
+    const textItems = await pageTextItems(page, viewport);
+    pageTexts.push(textItems);
+    analyzeStaffs(ink, staffs, textFretsOn || musicGlyphsOn ? textItems : null);
     for (const s of staffs) s.page = pages.length;
     pages.push({ pageEl, w: canvas.width, h: canvas.height, staffs });
   }
@@ -70,7 +73,7 @@ async function loadPdf(file) {
   // across rows and pages.
   const tabs = pages.flatMap((p) => p.staffs.filter((s) => s.kind === 'tab'));
   // Capo / tuning: from how tab and notation line up over the whole piece.
-  const tuning = applyTuning(tabs);
+  const tuning = applyTuning(tabs, printedTuning(pageTexts));
   if (tuning.match.some((o) => o)) console.log('tuning:', tuning);
   const timing = computeTiming(tabs);
   lastScore = { pages, tabs, tuning, ...timing };
@@ -141,6 +144,7 @@ function analyzeStaffs(ink, staffs, textItems) {
       checkPitches(s, notation.heads);
       for (const h of notation.heads) readNoteShape(ink, notation, h);
       if (notation.fromGlyphs) glyphValues(notation);
+      notation.tupletMarks = textItems ? tupletMarks(textItems, glyphs, notation, s) : [];
       notation.timeSig = detectTimeSignature(ink, notation);
     }
     notation = null;
@@ -1224,14 +1228,15 @@ function checkPitches(tab, heads) {
       claimed.add(n.head);
     }
   }
-  // Pass 2: for the rest, a runner-up digit that was nearly as good a match
-  // may fit a head that no other note explains.
+  // Pass 2: for the rest, weigh every readable digit: how close its match
+  // was to the best one, whether it fits a head no other note explains, and
+  // whether it is playable with the notes sounding with it.
   for (const n of tab.notes) {
     if (n.head) continue;
-    const alt = (n.alts || []).find(
+    const alt = consistencyOn ? bestFret(tab, n, (d) => !!at(n, d)) : (n.alts || []).find(
       (a) => a.digit !== n.fret && a.score <= MAX_SCORE && a.score - n.score <= 0.05 && at(n, a.digit),
     );
-    if (alt) {
+    if (alt && at(n, alt.digit)) {
       n.readAs = n.fret;
       n.fret = alt.digit;
       n.midi = soundingMidi(tab, n.string, n.fret);
@@ -1313,6 +1318,66 @@ function detectTimeSignature({ w, dark }, staff) {
     if (d && [2, 4, 8, 16].includes(d.digit) && u.digit > 0) found.push({ x: u.x, num: u.digit, den: d.digit, beats: (u.digit * 4) / d.digit });
   }
   return found;
+}
+
+// ---------------------------------------------------------------------------
+// Weighing the evidence for a fret
+//
+// The glyph reader gives each single digit a score per digit (lower is
+// better; MAX_SCORE is the cut-off). Instead of taking a runner-up only when
+// it is within a fixed margin and fits a head, every digit within reach is
+// weighed: its score distance from the best (one point per 0.05), plus 2 if
+// it fits a note head in the notation, plus 1 if it is playable with the
+// other fretted notes at the same moment (within a 4-fret span, or open).
+// The read digit stays unless another one wins by more than half a point.
+// ?consistency=off goes back to the fixed rule (and keeps bar repairs off).
+
+const consistencyOn = new URLSearchParams(location.search).get('consistency') !== 'off';
+// Bar repairs (see repairVoice): 'triplets' by default; ?repair=all also
+// changes a single wrong value, ?repair=off none.
+const repairMode = consistencyOn ? new URLSearchParams(location.search).get('repair') || 'triplets' : 'off';
+const repairOn = repairMode !== 'off';
+
+function playable(tab, n, fret) {
+  if (fret === 0) return true;
+  const sp = tab.spacing;
+  const others = tab.notes.filter((m) => m !== n && m.string !== n.string && Math.abs(m.x - n.x) < 0.6 * sp && m.fret > 0);
+  return others.every((m) => Math.abs(m.fret - fret) <= 4);
+}
+
+// Returns { digit } of the better fret, or null to keep the read one.
+function bestFret(tab, n, fitsHead) {
+  if (!n.alts || n.fret > 9) return null;
+  const value = (a) => -(a.score - n.score) / 0.05 + (fitsHead && fitsHead(a.digit) ? 2 : 0) + (playable(tab, n, a.digit) ? 1 : 0);
+  const mine = n.alts.find((a) => a.digit === n.fret) || { digit: n.fret, score: n.score };
+  let best = null;
+  for (const a of n.alts) {
+    if (a.digit === n.fret || a.score > MAX_SCORE + 0.1) continue;
+    if (value(a) > value(mine) + 0.5 && (!best || value(a) > value(best))) best = a;
+  }
+  return best;
+}
+
+// Tab rows without notation: playability alone, and no two numbers on one
+// string at the same moment (the worse match goes).
+function tidyFrets(tab) {
+  const sp = tab.spacing;
+  const drop = new Set();
+  for (const n of tab.notes) {
+    for (const m of tab.notes) {
+      if (m !== n && m.string === n.string && Math.abs(m.x - n.x) < 0.3 * sp && !drop.has(n) && (m.score > n.score || (m.score === n.score && m.x > n.x))) drop.add(m);
+    }
+  }
+  tab.notes = tab.notes.filter((n) => !drop.has(n));
+  if (tab.notation) return;
+  for (const n of tab.notes) {
+    const alt = bestFret(tab, n, null);
+    if (alt) {
+      n.readAs = n.fret;
+      n.fret = alt.digit;
+      n.check = 'corrected';
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1401,12 +1466,83 @@ function estimateTuning(tabs) {
   return { match, sound: match.map((o) => o - common), evidence: total, explained: Math.round((100 * scores.get(best)) / total) };
 }
 
+// Capo and tuning as printed on the page ("Capo 2", "Capo II", "Drop D",
+// "Tuning: D A D G B E", "½ step down"). The notation can't show a capo or a
+// tuning that moves all strings alike; the text can. Returns
+// { capo, strings } (strings: per-string offsets from standard, string 1
+// first) with null where nothing was found.
+const NOTE_SEMIS = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+const ROMAN = { I: 1, II: 2, III: 3, IV: 4, V: 5, VI: 6, VII: 7, VIII: 8, IX: 9, X: 10, XI: 11, XII: 12 };
+
+function pageLines(items) {
+  const sorted = [...items].sort((a, b) => a.base - b.base || a.x0 - b.x0);
+  const lines = [];
+  for (const it of sorted) {
+    const last = lines[lines.length - 1];
+    if (last && Math.abs(it.base - last.base) < 0.5 * it.size) last.parts.push(it);
+    else lines.push({ base: it.base, parts: [it] });
+  }
+  return lines.map((l) => l.parts.sort((a, b) => a.x0 - b.x0).map((p) => p.str).join(' ').replace(/\s+/g, ' '));
+}
+
+function printedTuning(pageTexts) {
+  const out = { capo: null, strings: null };
+  for (const items of pageTexts || []) {
+    for (const line of pageLines(items)) {
+      if (out.capo === null) {
+        const m = /\b(?:capo|kapo(?:daster)?)\.?\s*(?:on|at|auf|:|=)?\s*(?:fret|bund)?\.?\s*(\d{1,2}|[IVX]{1,4})\b/i.exec(line);
+        if (m) {
+          const v = /^\d+$/.test(m[1]) ? Number(m[1]) : ROMAN[m[1].toUpperCase()];
+          if (v >= 1 && v <= 12) out.capo = v;
+        }
+      }
+      if (out.strings === null) {
+        const t = /\b(?:tuning|stimmung)\s*[:=]?\s*((?:[A-G](?:#|b|♯|♭)?[\s,-]*){6})/i.exec(line);
+        if (t) {
+          const notes = [...t[1].matchAll(/([A-G])(#|b|♯|♭)?/g)].map((m) => NOTE_SEMIS[m[1]] + (m[2] === '#' || m[2] === '♯' ? 1 : m[2] ? -1 : 0));
+          if (notes.length === 6) {
+            // Written low string first; nearest offset from E A D G B E.
+            const std = [4, 9, 2, 7, 11, 4];
+            const off = notes.map((n, k) => ((((n - std[k]) % 12) + 18) % 12) - 6);
+            if (off.every((o) => o >= -5 && o <= 5)) out.strings = off.reverse();
+          }
+        } else if (/\bdrop\s*d\b/i.test(line)) out.strings = [0, 0, 0, 0, 0, -2];
+        else if (/\b(?:half|½|1\/2)[\s-]*step[\s-]*down\b|\btune[sd]?\s*down\s*(?:a\s*)?(?:half|½|1\/2)[\s-]*(?:a\s*)?step|\bE♭\s*tuning\b|\bEb\s*(?:standard|tuning)\b/i.test(line)) out.strings = [-1, -1, -1, -1, -1, -1];
+        else if (/\btune[sd]?\s*down\s*(?:a\s*)?(?:whole|1|one|full)[\s-]*step/i.test(line)) out.strings = [-2, -2, -2, -2, -2, -2];
+      }
+    }
+    // Guitar Pro lists only the strings that differ: "1 = D", "6 = C".
+    if (out.strings === null) {
+      const std = [4, 11, 7, 2, 9, 4]; // string 1..6: E B G D A E
+      const found = new Array(6).fill(0);
+      let any = false;
+      for (const line of pageLines(items)) {
+        for (const m of line.matchAll(/(?:^|\s)([1-6])\s*=\s*([A-G])\s*(♯|#|♭|b)?(?=\s|$)/g)) {
+          const pc = NOTE_SEMIS[m[2]] + (m[3] === '#' || m[3] === '♯' ? 1 : m[3] ? -1 : 0);
+          const k = Number(m[1]) - 1;
+          found[k] = ((((pc - std[k]) % 12) + 18) % 12) - 6;
+          any = true;
+        }
+      }
+      if (any && found.every((o) => o >= -5 && o <= 5)) out.strings = found;
+    }
+  }
+  return out;
+}
+
 // Estimate the tuning and redo the pitch cross-check and every note's pitch
-// with it.
-function applyTuning(tabs) {
+// with it. The sound gets the printed tuning and capo where the page has
+// them; otherwise the estimated differences between strings.
+function applyTuning(tabs, printed = { capo: null, strings: null }) {
   const tuning = tuningOn ? estimateTuning(tabs) : { ...STANDARD_TUNING };
+  if (tuningOn) {
+    const base = printed.strings || tuning.sound;
+    tuning.sound = base.map((o) => o + (printed.capo || 0));
+    tuning.printed = printed;
+  }
   for (const tab of tabs) {
     tab.tuning = tuning;
+    if (consistencyOn) tidyFrets(tab);
     if (tab.notation) checkPitches(tab, tab.notation.heads);
     else for (const n of tab.notes) n.midi = soundingMidi(tab, n.string, n.fret);
   }
@@ -1642,6 +1778,79 @@ function barSplits(tab, bar) {
   return [[voice(up), voice(down)], single];
 }
 
+// A voice that doesn't fill its bar (L beats) has a value read wrong. Two
+// repairs are tried, in this order:
+//   1. Triplets (tuplet numbers aren't read): runs of three equal notes of
+//      at most a quarter, read as triplets (3 x v -> 2 x v), from the left,
+//      as many as it takes to make the bar exactly full.
+//   2. One event with a wrong value: halved, doubled, or a dot added or
+//      removed. Only taken if exactly one event fits (values read from a
+//      music font are trusted and changed only if no other event fits).
+// Sets v.repaired when it worked.
+// Printed "3"s of triplets: a text item "3" or the SMuFL tuplet digit 3
+// above or below the notation staff (not inside it, where fingerings sit
+// next to heads, and not on the tab staff), at most 5 spaces away.
+function tupletMarks(items, glyphs, notation, tab) {
+  const sp = notation.spacing;
+  const near = (y) => (y < notation.lines[0] - 0.5 * sp && y > notation.lines[0] - 6 * sp) || (y > notation.lines[4] + 0.5 * sp && y < Math.min(tab.lines[0] - 0.5 * tab.spacing, notation.lines[4] + 6 * sp));
+  const marks = [];
+  for (const it of items) {
+    if (!/^\s*3\s*$/.test(it.str) || it.size > 2.5 * sp) continue;
+    const y = it.base - 0.36 * it.size;
+    if (near(y)) marks.push({ x: (it.x0 + it.x1) / 2 });
+  }
+  for (const g of glyphs) if (g.code === 0xe883 && near(g.y)) marks.push({ x: g.x0 + g.w / 2 });
+  return marks;
+}
+
+function repairVoice(v, L, marks = null) {
+  const sum = () => v.reduce((a, e) => a + e.value, 0);
+  const diff = sum() - L;
+  if (!v.length || Math.abs(diff) < 1e-6) return;
+  if (diff > 0) {
+    const runs = [];
+    for (let i = 0; i + 2 < v.length; ) {
+      const x = v[i].value;
+      const marked = !marks || marks.some((m) => Math.abs(m.x - v[i + 1].x) < 2 * (v[i + 2].x - v[i].x + 1) / 2);
+      if (x <= 1 && v[i + 1].value === x && v[i + 2].value === x && marked) {
+        runs.push(i);
+        i += 3;
+      } else i++;
+    }
+    let left = diff;
+    const pick = [];
+    for (const i of runs) {
+      if (v[i].value <= left + 1e-6) {
+        pick.push(i);
+        left -= v[i].value;
+      }
+      if (Math.abs(left) < 1e-6) break;
+    }
+    if (pick.length && Math.abs(left) < 1e-6) {
+      for (const i of pick) for (let k = 0; k < 3; k++) {
+        v[i + k].value *= 2 / 3;
+        v[i + k].triplet = true;
+      }
+      v.sum = sum();
+      v.repaired = true;
+      return;
+    }
+  }
+  if (repairMode !== 'all') return;
+  const exact = (e) => e.rest || (e.heads.length && e.heads.every((h) => h.glyphBeats));
+  const fits = (e) => [2, 0.5, 1.5, 2 / 3].map((f) => e.value * f).filter((nv) => Math.abs(diff - (e.value - nv)) < 1e-6);
+  for (const pool of [v.filter((e) => !exact(e)), v.filter(exact)]) {
+    const cands = pool.filter((e) => fits(e).length);
+    if (cands.length === 1) {
+      cands[0].value = fits(cands[0])[0];
+      v.sum = sum();
+      v.repaired = true;
+      return;
+    }
+    if (cands.length > 1) return; // ambiguous: leave it to x alignment
+  }
+}
+
 function placeNotationBar(b, L, events) {
   const sp = b.tab.notation.spacing;
   // A whole rest alone in its voice fills the bar, whatever the meter.
@@ -1653,6 +1862,7 @@ function placeNotationBar(b, L, events) {
       }
     }
   }
+  if (repairOn) for (const s of b.splits) for (const v of s) repairVoice(v, L, b.tab.notation.tupletMarks);
   const full = (v) => Math.abs(v.sum - L) < 1e-6;
   // Prefer the split with more complete voices and no overfull one.
   const score = (s) => s.filter(full).length - 2 * s.filter((v) => v.sum > L + 1e-6).length;
@@ -1689,7 +1899,7 @@ function placeNotationBar(b, L, events) {
   }
 
   const complete = voices.filter(full).length;
-  b.status = complete === voices.length ? 'complete' : complete ? 'aligned' : 'estimated';
+  b.status = complete === voices.length ? (voices.some((v) => v.repaired) ? 'repaired' : 'complete') : complete ? 'aligned' : 'estimated';
 
   // Hand onsets and durations to the tab notes.
   const notesOfHead = new Map();

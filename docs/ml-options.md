@@ -453,3 +453,40 @@ Options, by expected gain:
 
 Suggested order: 1, then 2 folded into it as the learned consistency layer, then 3 for font-less
 PDFs; 5 in parallel (it only touches the play-along code); 4 only if 1–3 stop improving.
+
+## Roadmap step 2, second part: printed capo, bar check, weighing the evidence
+
+Four additions to `app.js`, each with its own switch for comparison:
+
+- **Capo and tuning from the page text** (`printedTuning`): "Capo 2", "Capo. fret 5", "Capo II",
+  "Drop D", "Tuning: D A D G B E", "Tune down 1/2 step", and Guitar Pro's list of the strings that
+  differ ("1 = D", "6 = C"). This is the part the notation can't show (see step 2, first part).
+  Where the page has it, the sound uses it; otherwise the estimated string differences. On the 12
+  library pieces it matched the capo and tuning stored in every Guitar Pro file exactly. Notes
+  now come out at their real pitch (validation finds transposition 0).
+- **Bar check** (`repairVoice`, `?repair=off|triplets|all`): a voice whose values don't fill the
+  bar is repaired by reading runs of three equal notes as **triplets**, but only where a printed
+  "3" (text item or SMuFL tuplet digit) sits over or under the run (`tupletMarks`). Without that
+  condition, and with the second repair (`?repair=all`: change one wrong value so the bar fits),
+  rhythm *fell* on the repository (74.1 → 70.9 %): three equal notes or one changeable value
+  often fit by chance. Only the marked-triplet repair is on by default.
+- **Weighing the digit reader against the other evidence** (`bestFret`): instead of taking a
+  runner-up digit only within a fixed margin, every readable digit is scored by its distance from
+  the best match, whether it fits a notation head, and whether it is playable with the notes
+  sounding with it.
+- **Playability and duplicates** (`playable`, `tidyFrets`): no two numbers on one string at the
+  same moment; on tab-only rows the playability term alone can switch a doubtful digit.
+
+The last two change nothing measurable on the three sets — nearly every test PDF now has its fret
+numbers as text, so there is nothing left to re-weigh; they matter for raster PDFs.
+`?consistency=off` turns off the last three; the printed capo/tuning goes with `?tuning=off`.
+
+| Weighted by reference notes | Recall | Precision | Rhythm | Durations |
+|---|---|---|---|---|
+| Repository | 93.6 → 93.6 | 93.7 → 93.7 | 74.1 → 74.1 | 69.8 → 69.8 |
+| Local library | 75.8 → **80.5** | 82.9 → **87.5** | 71.1 → **76.6** | 72.9 → 72.7 |
+| PDMX held out | 86.1 → 86.2 | 94.1 → 94.1 | 62.9 → **63.7** | 64.4 → 64.7 |
+
+Most of the library gain is the printed tuning (the three alternate-tuning pieces now reach 92–99 %
+recall); the marked triplets add rhythm on four library pieces and one PDMX score. No PDF got
+worse except one piece's durations (44 → 35 %).

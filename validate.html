@@ -33,7 +33,9 @@ with alphaTab. So is <code>ml/data/pdmx_val/</code> (built by <code>ml/pdmx_val.
 MuseScore scores from PDMX that the digit net never trained on, with MusicXML references.
 <code>?set=repo</code>, <code>?set=local</code> or <code>?set=pdmx</code> checks one group only;
 <code>?text=off</code> reads fret numbers from pixels even where the PDF has them as text, <code>?glyphs=off</code>
-note heads, dots, flags and rests from pixels even where the PDF has a music font. Guitar Pro
+note heads, dots, flags and rests from pixels even where the PDF has a music font. <code>?tuning=off</code>
+ignores capo and tuning (estimated and printed), <code>?consistency=off</code> the bar check and fret weighing,
+<code>?repair=all</code> also lets the bar check change single values. Guitar Pro
 "triplet feel" (swing) is switched off in references, so they match the printed rhythm.</p>
 <div id="status">Starting…</div>
 <table id="results">
