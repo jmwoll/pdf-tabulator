@@ -131,3 +131,32 @@ For comparisons that must not replace the app's net: `train.html?tag=NAME` build
 `ml/data/samples-NAME.bin` and saves `ml/model/digit-net-NAME.json`; adding `&skip=3` trains without
 the restyled source (saved as `digit-net-NAME-skip3.json`; it is still evaluated on it). Load such a
 net in the app or `validate.html` with `?digitnet=digit-net-NAME`.
+
+## Play-along: simulated takes and the follower benchmark
+
+Step 1 of [`docs/ml-play-along.md`](../docs/ml-play-along.md): takes of a guitarist playing a tab,
+rendered from the score the app extracts, with the exact score position at every moment; and a
+benchmark that runs the app's follower (`createFollower`) on them.
+
+```bash
+pip install scipy numba                                   # into ml/.venv; not needed by the app
+ml/.venv/bin/python ml/play_bench.py scores --limit 80    # extract scores (headless Chrome) -> ml/data/play/scores/
+ml/.venv/bin/python ml/play_render.py                     # render takes -> ml/data/play/takes/ (wav + label json)
+ml/.venv/bin/python ml/play_bench.py bench --tag baseline # follow every take, write ml/data/play/bench-baseline.tsv
+```
+
+- `play_bench.py scores` runs the app's pipeline on each PDF (`ml/follow.html` + `ml/follow_data.js`)
+  and stores the notes the play-along follows (repeats played out) with their tab string and fret.
+  Sets: `example` (example_tabs), `test` (test/ PDFs), `pdmx_val`, `lily` (generated LilyPond
+  pieces), `pdmx` (PDMX tab scores).
+- `play_render.py` simulates a player (tempo drift, rubato, jitter, strums; by level also pauses,
+  wrong, missing and extra notes, restarts, skipped bars, legato notes, another tuning) and a guitar
+  (plucked-string synthesis per tab string, notes ring until their string is struck again, body,
+  room, microphone, noise). Three levels: `clean`, `natural`, `hard`. A take's label holds the true
+  position as (time, beat) knots, split into segments where the player jumps, and every sounded note.
+- `play_bench.py bench` runs `followOffline` on each take with the tempo the simulated player set
+  (`bpm_set`; the app's default 100 for 40 % of non-clean takes) and reports mean/median caret error
+  (beats), share within 1 beat, share more than 4 beats off, time to lock on, recovery time after a
+  jump, backward travel and jumps of the caret per minute, mean |acceleration| (beats/s²), and
+  whether the tuning shift was found. `--tune '{"BACK": 0}'` passes follower settings, `--tag` names
+  the run. Traces are cached in `ml/data/play/traces/<tag>/`.
