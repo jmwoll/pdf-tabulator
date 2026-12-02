@@ -536,3 +536,39 @@ drops on three Guitar Pro library pieces (83 → 69 %, 87 → 82 %, 54 → 42 %)
 Next for the rhythm net: more and more varied training data (all ~700 PDMX training scores,
 LilyPond pieces from `ml/gen_pieces.py` with their known rhythm, other engravers' spacing), use
 its confidence to decide per bar between net and rules, and predict durations, not only onsets.
+
+## Rhythm net, second version: more data, trained in Python
+
+**Workflow moved out of the browser** (the TF.js page was slow when hidden and crashed on the
+larger build): `ml/rhythm_extract.py` drives the installed Chrome headless with Playwright and
+runs the app's own pipeline on each piece in a fresh page (809 pieces in 3.6 minutes, 6 workers;
+restartable); `ml/rhythm_train.py` trains the same network in PyTorch and exports ONNX;
+the app runs it with onnxruntime-web (WebAssembly, loaded only when the model exists), in a
+second timing pass because inference is asynchronous. `ml/validate_headless.py` runs
+validate.html without a window.
+
+**Data:** all PDMX training scores up to 12 pages (409, was 288) and 400 generated LilyPond
+pieces whose JSON now records each note's bar and onset (`ml/gen_pieces.py`).
+
+On held-out PDMX bars (10,626 events), onsets right:
+
+| Bar, as the rules timed it | Rules | Net, PDMX only | Net, PDMX + LilyPond |
+|---|---|---|---|
+| estimated | 32.8 % | 71.4 % | **77.3 %** |
+| tab-only | 71.6 % | 84.3 % | **89.9 %** |
+| aligned | 76.4 % | 78.3 % | 78.6 % |
+
+The LilyPond pieces add about 6 points where the net is used.
+
+**validate.html**, rhythm weighted by reference notes (first version → PDMX only → PDMX + LilyPond):
+repository 80.1 → 79.6 → 79.9 %, local library 74.8 → 74.4 → **76.3 %**, PDMX held out
+67.9 → 68.7 → **68.8 %**; recall and precision within ±0.3 points. The PDMX + LilyPond model
+is the one in `ml/model/rhythm-net.onnx`.
+
+So more data raised the net's accuracy on its own bars by 6–13 points, but end to end the gain
+is small (+1.5 points rhythm on the library, +0.9 on PDMX, −0.2 on the repository). The net only
+times estimated and tab-only bars, and on the validation PDFs much of the remaining rhythm error
+lies elsewhere: bars the rules call complete or aligned but get wrong, meter detection, and
+durations. Next: let the net also judge the rules' "complete"/"aligned" bars by its confidence,
+predict durations, and add engravers other than MuseScore and LilyPond (Guitar Pro, TablEdit
+spacing) to the training data.

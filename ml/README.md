@@ -98,3 +98,36 @@ TensorFlow.js and saves `ml/model/rhythm-net.json`. Details and results in
 ```bash
 python3 ml/pdmx_rhythm.py ml/data/pdmx ml/data/pdmx_rhythm 400
 ```
+
+## Style transfer from the local library (experiment)
+
+LilyPond pages all look like LilyPond. `style_survey.py` + `style_chimera.py` give generated pieces the
+fret glyphs and tab lines of real tabs from the local library (`additional_guitar_lib/`), keeping
+LilyPond's exact ground truth:
+
+- `style_survey.py` picks donors at random (seeded): PDFs that are not in a validation pair
+  (`pairs.json`), have a page with 2+ TAB staffs, print fret numbers as text (so the text layer says
+  which digit each glyph is), and don't repeat an earlier pick's style (fret font + staff size).
+- `style_chimera.py` profiles each donor (glyph bitmaps rendered from the donor's own fonts with the
+  line art removed, digit size/offset/side bearings relative to the string spacing, line thickness and
+  darkness, white-out gap), fills digits the donor never prints from the best-matching system font, then
+  redraws the tab lines and fret numbers of LilyPond pages in that style. The output is an image PDF
+  whose point-and-click links (same URIs) carry the new glyph boxes, plus the piece's `.json`, so
+  `train.js`'s `labeledCandidates` reads it like a LilyPond piece.
+
+```bash
+pip install pymupdf opencv-python-headless numpy pillow   # not needed by the app
+python3 gen_pieces.py data/style/src 20 61 && (cd data/style/src && ls *.ly | xargs -n 4 lilypond --loglevel=ERROR)
+python3 style_survey.py ../additional_guitar_lib data/style/donors.json 5 1
+python3 style_chimera.py data/style/donors.json ../additional_guitar_lib data/style/src data/style/out 4 1
+```
+
+If `ml/data/style/out/manifest.json` exists, **1. Build dataset** in `train.html` adds these pieces as a
+fourth source ("restyled"; every 10th piece held out, pages under 80 % coverage left out, like LilyPond
+pieces). Only vector donors are supported so far; scans and tabs whose digits are outlined paths would
+need their glyphs labelled first.
+
+For comparisons that must not replace the app's net: `train.html?tag=NAME` builds/reads
+`ml/data/samples-NAME.bin` and saves `ml/model/digit-net-NAME.json`; adding `&skip=3` trains without
+the restyled source (saved as `digit-net-NAME-skip3.json`; it is still evaluated on it). Load such a
+net in the app or `validate.html` with `?digitnet=digit-net-NAME`.

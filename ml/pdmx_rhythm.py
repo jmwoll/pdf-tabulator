@@ -7,11 +7,11 @@ ml/train.js), keeps those with at most MAX_PAGES pages, extracts their
 MusicXML from mxl.tar.gz and writes PDF + MusicXML pairs to OUT/pairs.json.
 Everything stays under ml/data/ (not committed).
 
-Usage: python3 ml/pdmx_rhythm.py ml/data/pdmx ml/data/pdmx_rhythm [COUNT]
+Usage: python3 ml/pdmx_rhythm.py ml/data/pdmx ml/data/pdmx_rhythm [COUNT] [MAX_PAGES]
 """
 import csv, io, json, os, random, re, sys, tarfile, zipfile, xml.etree.ElementTree as ET
 
-MAX_PAGES = 6
+MAX_PAGES = int(sys.argv[4]) if len(sys.argv) > 4 else 6
 src, out = sys.argv[1], sys.argv[2]
 count = int(sys.argv[3]) if len(sys.argv) > 3 else 400
 csv.field_size_limit(10**9)

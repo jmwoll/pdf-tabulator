@@ -83,15 +83,18 @@ def note_token(string, fret, dur=''):
     return f'{pitch(OPEN[string - 1] + fret)}{dur}\\{string}'
 
 
-def event_parts(rng, strings, dur, style):
-    """One event (single note, chord or rest) as token parts."""
+def event_parts(rng, strings, dur, style, when=(0, 0)):
+    """One event (single note, chord or rest) as token parts. Notes are
+    recorded as (string, fret, bar, onset in sixteenths); grace notes get
+    onset -1 (no time of their own)."""
+    bar, pos = when
     if rng.random() < style['rests']:
         return [(f'r{DUR[dur]} ', None)]
     parts = []
     if rng.random() < style['grace']:
         s, f = rng.choice(strings), fret_choice(rng)
         parts.append(('\\grace ', None))
-        parts.append((note_token(s, f, '8'), (s, f)))
+        parts.append((note_token(s, f, '8'), (s, f, bar, -1)))
         parts.append((' ', None))
     if style['chords'] and rng.random() < 0.6:
         k = rng.randint(2, min(5, len(strings)))
@@ -100,7 +103,7 @@ def event_parts(rng, strings, dur, style):
         parts.append(('<', None))
         for i, s in enumerate(chosen):
             f = max(0, base + rng.randint(-1, 3)) if rng.random() < 0.85 else 0
-            parts.append((note_token(s, f), (s, f)))
+            parts.append((note_token(s, f), (s, f, bar, pos)))
             if i < len(chosen) - 1:
                 parts.append((' ', None))
         parts.append((f'>{DUR[dur]}', None))
@@ -108,10 +111,10 @@ def event_parts(rng, strings, dur, style):
         # Dead note: an "X" in the tab, recorded with fret -1 ("not a digit").
         s, f = rng.choice(strings), fret_choice(rng)
         parts.append(('\\deadNote ', None))
-        parts.append((note_token(s, f, DUR[dur]), (s, -1)))
+        parts.append((note_token(s, f, DUR[dur]), (s, -1, bar, pos)))
     else:
         s, f = rng.choice(strings), fret_choice(rng)
-        parts.append((note_token(s, f, DUR[dur]), (s, f)))
+        parts.append((note_token(s, f, DUR[dur]), (s, f, bar, pos)))
     if rng.random() < style['gliss']:
         parts.append(('\\glissando', None))
     parts.append((' ', None))
@@ -120,10 +123,12 @@ def event_parts(rng, strings, dur, style):
 
 def voice(w, name, rng, meter_len, bars, strings, style):
     w.line(f'{name} = {{')
-    for _ in range(bars):
+    for bar in range(bars):
         parts = []
+        pos = 0
         for d in split_bar(rng, meter_len, style['busy']):
-            parts += event_parts(rng, strings, d, style)
+            parts += event_parts(rng, strings, d, style, (bar, pos))
+            pos += d
         parts.append(('|', None))
         w.music_line(parts)
     w.line('}')
@@ -175,7 +180,7 @@ def piece(rng, title):
     w.line('  >>')
     w.line('  \\layout { \\context { \\Score \\override Glissando.breakable = ##t } }')
     w.line('}')
-    return '\n'.join(w.lines) + '\n', w.notes, {'font': font, 'kind': kind, 'tab_only': tab_only}
+    return '\n'.join(w.lines) + '\n', w.notes, {'font': font, 'kind': kind, 'tab_only': tab_only, 'meter_len': meter_len}
 
 
 def main():

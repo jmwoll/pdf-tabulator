@@ -76,7 +76,13 @@ async function loadPdf(file) {
   // Capo / tuning: from how tab and notation line up over the whole piece.
   const tuning = applyTuning(tabs, printedTuning(pageTexts));
   if (tuning.match.some((o) => o)) console.log('tuning:', tuning);
-  const timing = computeTiming(tabs);
+  let timing = computeTiming(tabs);
+  // Bars the rules couldn't time exactly get their onsets from the rhythm
+  // net (asynchronous), then the piece is timed again with them.
+  if (rhythmNet) {
+    const overrides = await rhythmOnsets(tabs);
+    if (overrides.size) timing = computeTiming(tabs, overrides);
+  }
   lastScore = { pages, tabs, tuning, ...timing };
   console.log('score:', lastScore);
 
@@ -848,9 +854,12 @@ let digitNet = null; // { layers } once loaded
 let digitSamples = null; // when an array, every recognized candidate is recorded (training data)
 
 const digitNetReady = (async () => {
-  if (new URLSearchParams(location.search).get('digits') === 'templates') return;
+  const q = new URLSearchParams(location.search);
+  if (q.get('digits') === 'templates') return;
+  // ?digitnet=NAME loads ml/model/NAME.json instead (to compare experimental nets).
+  const name = (q.get('digitnet') || 'digit-net').replace(/[^\w-]/g, '');
   try {
-    const url = new URL('ml/model/digit-net.json', document.currentScript?.src || location.href);
+    const url = new URL(`ml/model/${name}.json`, document.currentScript?.src || location.href);
     const r = await fetch(url);
     if (!r.ok) return;
     const json = await r.json();
@@ -1623,22 +1632,38 @@ function readNoteShape({ w, dark }, staff, h) {
 // Net: 1D convolutions over the bar's events (each sees its neighbours),
 // one probability per onset on a grid of 1/12 beat (16ths and triplets).
 // Decoding picks strictly rising onsets inside the bar with the highest
-// total log-probability. Weights in ml/model/rhythm-net.json; without the
-// file, or with ?rhythm=off, the rules' timing stays.
+// total log-probability. Trained in PyTorch (ml/rhythm_train.py), exported
+// to ml/model/rhythm-net.onnx and run with onnxruntime-web (WebAssembly);
+// without the file, or with ?rhythm=off, the rules' timing stays.
 
 const RHYTHM_GRID = 12; // steps per beat
 const RHYTHM_MAX = 6 * RHYTHM_GRID; // bars up to 6 beats
 const RHYTHM_F = 19; // features per event
-let rhythmNet = null;
+let rhythmNet = null; // { session } once the ONNX model is loaded
+
+const RHYTHM_MODEL = 'ml/model/rhythm-net.onnx';
+const ORT_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/';
 
 const rhythmNetReady = (async () => {
   if (new URLSearchParams(location.search).get('rhythm') === 'off') return;
   try {
-    const r = await fetch(new URL('ml/model/rhythm-net.json', document.currentScript?.src || location.href));
+    // ?rhythmModel=path loads another model (to compare trained variants).
+    const file = new URLSearchParams(location.search).get('rhythmModel') || RHYTHM_MODEL;
+    const r = await fetch(new URL(file, document.currentScript?.src || location.href));
     if (!r.ok) return;
-    const json = await r.json();
-    const f32 = (b64) => new Float32Array(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)).buffer);
-    rhythmNet = { layers: json.layers.map((l) => ({ ...l, w: f32(l.w), b: f32(l.b) })) };
+    const model = new Uint8Array(await r.arrayBuffer());
+    // onnxruntime-web (WebAssembly), loaded only when there is a model.
+    if (typeof ort === 'undefined') {
+      await new Promise((res, rej) => {
+        const s = document.createElement('script');
+        s.src = ORT_CDN + 'ort.min.js';
+        s.onload = res;
+        s.onerror = () => rej(new Error('could not load onnxruntime-web'));
+        document.head.appendChild(s);
+      });
+    }
+    ort.env.wasm.wasmPaths = ORT_CDN;
+    rhythmNet = { session: await ort.InferenceSession.create(model, { executionProviders: ['wasm'] }) };
   } catch (e) {
     console.warn('rhythm net not loaded:', e);
   }
@@ -1695,35 +1720,10 @@ function rhythmFeatures(tab, b, events) {
   return f;
 }
 
-// Forward pass: conv1d layers (kernel k, 'same' padding, dilation d, ReLU)
-// over the events, then a per-event dense layer to RHYTHM_MAX logits.
-// Weights as exported from TensorFlow.js: conv w [k][in][out], dense w [in][out].
-function runRhythmNet(x, T) {
-  let C = RHYTHM_F;
-  for (const Ly of rhythmNet.layers) {
-    const O = Ly.out, y = new Float32Array(T * O);
-    if (Ly.type === 'conv') {
-      const k = Ly.k, d = Ly.dilation || 1, half = (k - 1) >> 1;
-      for (let t = 0; t < T; t++) for (let o = 0; o < O; o++) {
-        let s = Ly.b[o];
-        for (let j = 0; j < k; j++) {
-          const tt = t + (j - half) * d;
-          if (tt < 0 || tt >= T) continue;
-          for (let c = 0; c < C; c++) s += x[tt * C + c] * Ly.w[(j * C + c) * O + o];
-        }
-        y[t * O + o] = s > 0 ? s : 0;
-      }
-    } else {
-      for (let t = 0; t < T; t++) for (let o = 0; o < O; o++) {
-        let s = Ly.b[o];
-        for (let c = 0; c < C; c++) s += x[t * C + c] * Ly.w[c * O + o];
-        y[t * O + o] = Ly.last ? s : s > 0 ? s : 0;
-      }
-    }
-    x = y;
-    C = O;
-  }
-  return x; // logits, T x RHYTHM_MAX
+// The net's logits for one bar (T events x RHYTHM_MAX onset steps).
+async function runRhythmNet(x, T) {
+  const out = await rhythmNet.session.run({ x: new ort.Tensor('float32', x, [1, T, RHYTHM_F]) });
+  return out.logits.data;
 }
 
 // Strictly rising grid onsets below G with the highest total log-softmax.
@@ -1757,13 +1757,30 @@ function decodeOnsets(logits, T, G) {
   return out;
 }
 
-function applyRhythmNet(b) {
-  const L = b.length, G = Math.round(L * RHYTHM_GRID);
-  if (G > RHYTHM_MAX) return;
+// Net onsets (grid steps per event) for every bar the rules timed as
+// 'estimated' or 'tab-only' — on held-out PDMX bars the net beats the rules
+// clearly only there; the rules win on bars they could time exactly.
+// Returns Map bar -> onsets.
+async function rhythmOnsets(tabs) {
+  const out = new Map();
+  for (const tab of tabs) {
+    for (const b of tab.barInfo) {
+      if (b.status !== 'estimated' && b.status !== 'tab-only') continue;
+      const G = Math.round(b.length * RHYTHM_GRID);
+      const events = rhythmEvents(tab, b.bar);
+      if (!events.length || G > RHYTHM_MAX) continue;
+      const logits = await runRhythmNet(rhythmFeatures(tab, b, events), events.length);
+      const onsets = decodeOnsets(logits, events.length, G);
+      if (onsets) out.set(b.bar, onsets);
+    }
+  }
+  return out;
+}
+
+function applyOnsets(b, onsets) {
+  const L = b.length;
   const events = rhythmEvents(b.tab, b.bar);
-  if (!events.length) return;
-  const onsets = decodeOnsets(runRhythmNet(rhythmFeatures(b.tab, b, events), events.length), events.length, G);
-  if (!onsets) return;
+  if (events.length !== onsets.length) return;
   events.forEach((e, i) => {
     const t = onsets[i] / RHYTHM_GRID;
     const next = i + 1 < events.length ? onsets[i + 1] / RHYTHM_GRID : L;
@@ -1800,7 +1817,7 @@ function applyRhythmNet(b) {
 // status 'complete' | 'aligned' | 'estimated' | 'tab-only'.
 // Returns { beatsPerBar, totalBeats }.
 
-function computeTiming(tabs) {
+function computeTiming(tabs, overrides = null) {
   // Pass 1: events and voice splits for every bar with notation.
   const bars = [];
   for (const tab of tabs) {
@@ -1840,10 +1857,8 @@ function computeTiming(tabs) {
     if (b.splits) placeNotationBar(b, meter, events);
     else placeTabOnlyBar(b, meter);
     // Bars the rules couldn't time exactly: onsets from the rhythm net.
-    // (On held-out PDMX bars the net beats the rules clearly only there:
-    // estimated 78 vs 36 %, tab-only 93 vs 91 %; the rules win on bars they
-    // could time exactly.)
-    if (rhythmNet && (b.status === 'estimated' || b.status === 'tab-only')) applyRhythmNet(b);
+    const net = overrides?.get(b.bar);
+    if (net) applyOnsets(b, net);
   }
 
   // Pass 3: ties.
