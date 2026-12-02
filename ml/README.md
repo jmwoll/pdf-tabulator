@@ -85,3 +85,16 @@ metadata has no conflict (`license_conflict` in `PDMX.csv`). PDMX is
 CC BY 4.0: credit it (Long, Novack, Berg-Kirkpatrick, McAuley: "PDMX: A
 Large-Scale Public Domain MusicXML Dataset for Symbolic Music Processing",
 ICASSP 2025) wherever the trained net is published.
+
+## Rhythm net
+
+`ml/pdmx_rhythm.py` extracts MusicXML + PDF for PDMX tab scores outside every held-out set into
+`ml/data/pdmx_rhythm/`. <http://localhost:8766/ml/rhythm.html?rhythm=off>: **1. Build dataset**
+runs the pipeline on each PDF, aligns its bars with the MusicXML measures and labels each event
+with its true onset (`ml/data/rhythm_samples.bin`); **2. Train + save** trains the net with
+TensorFlow.js and saves `ml/model/rhythm-net.json`. Details and results in
+`docs/ml-options.md` ("Rhythm net").
+
+```bash
+python3 ml/pdmx_rhythm.py ml/data/pdmx ml/data/pdmx_rhythm 400
+```

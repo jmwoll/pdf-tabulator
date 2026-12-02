@@ -490,3 +490,49 @@ numbers as text, so there is nothing left to re-weigh; they matter for raster PD
 Most of the library gain is the printed tuning (the three alternate-tuning pieces now reach 92–99 %
 recall); the marked triplets add rhythm on four library pieces and one PDMX score. No PDF got
 worse except one piece's durations (44 → 35 %).
+
+## Rhythm net (further option 1, first version)
+
+**Training data without any labelling:** `ml/pdmx_rhythm.py` takes 288 six-string PDMX scores
+outside every held-out set; `ml/rhythm.html` runs the real pipeline on each PDF, aligns its bars
+with the MusicXML measures by their fret numbers (dynamic programming over bars; 9,210 of 12,046
+bars aligned), and labels every event — the fret numbers at one x — with its true onset. That
+gives 8,552 bars / 48,542 labelled events of exactly what the app sees, paired with the truth.
+
+**Net** (`rhythmEvents`, `rhythmFeatures`, `runRhythmNet`, `decodeOnsets` in `app.js`): 19
+features per event (x position and gaps, chord size, the matched heads' value, dots, beams and
+stems, the rules' own onset and bar status, meter); four 1D convolutions over the bar's events
+(dilations 1, 2, 4, 1, so each event sees the whole bar) and one output per onset on a 1/12-beat
+grid (sixteenths and triplets). Decoding picks strictly rising onsets inside the bar with the
+highest total log-probability. 338 KB, plain-JS forward pass, matches TensorFlow.js within 1e-5.
+(TF.js has no gradient for dilated convolutions, so training writes them as shifted copies.)
+`?rhythm=off` keeps the rules' timing.
+
+On held-out training-split bars, events placed right:
+
+| Bar, as the rules timed it | Net | Rules |
+|---|---|---|
+| estimated (voices don't add up) | **78.5 %** | 35.7 % |
+| tab-only | **92.8 %** | 90.9 % |
+| aligned | 70.7 % | 71.4 % |
+| complete / repaired | 88 / 78 % | **98 / 97 %** |
+
+So the app uses the net only for estimated and tab-only bars.
+
+**validate.html**, weighted by reference notes (before → after):
+
+| | Recall | Precision | Rhythm | Durations |
+|---|---|---|---|---|
+| Repository | 93.6 → **96.8** | 93.7 → **96.5** | 74.1 → **80.1** | 69.8 → 70.8 |
+| Local library | 80.5 → **82.7** | 87.5 → **90.0** | 76.6 → 74.8 | 72.7 → 72.5 |
+| PDMX held out | 86.2 → 86.7 | 94.1 → **95.8** | 63.7 → **67.9** | 64.7 → **70.9** |
+
+(Recall and precision rise too because validation groups notes into events by onset.) Big
+single gains: tab-only rows (64 → 100 %, 29 → 62 %, 36 → 70 % rhythm), TablEdit PDFs with
+estimated bars (62 → 100 %, 63 → 90 %). Losses: the net learned MuseScore's spacing, and rhythm
+drops on three Guitar Pro library pieces (83 → 69 %, 87 → 82 %, 54 → 42 %) and two PDMX scores
+(61 → 33 %, 73 → 48 %).
+
+Next for the rhythm net: more and more varied training data (all ~700 PDMX training scores,
+LilyPond pieces from `ml/gen_pieces.py` with their known rhythm, other engravers' spacing), use
+its confidence to decide per bar between net and rules, and predict durations, not only onsets.

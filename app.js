@@ -31,6 +31,7 @@ window.addEventListener('drop', (e) => {
 
 async function loadPdf(file) {
   await digitNetReady;
+  await rhythmNetReady;
   player?.stop();
   pagesEl.textContent = '';
   let pdf;
@@ -1610,6 +1611,173 @@ function readNoteShape({ w, dark }, staff, h) {
 }
 
 // ---------------------------------------------------------------------------
+// Rhythm net
+//
+// For bars the rules can't time exactly (voices that don't add up, tab rows
+// without notation), a small net places each event (the fret numbers at one
+// x) in time. It sees what the pipeline sees: x positions and gaps, chord
+// sizes, the matched heads' values, stems, beams and dots, and the rules' own
+// onset guess. Trained on PDMX scores (public domain / CC0 MuseScore
+// engravings) whose MusicXML gives the true onsets; see ml/rhythm.html.
+//
+// Net: 1D convolutions over the bar's events (each sees its neighbours),
+// one probability per onset on a grid of 1/12 beat (16ths and triplets).
+// Decoding picks strictly rising onsets inside the bar with the highest
+// total log-probability. Weights in ml/model/rhythm-net.json; without the
+// file, or with ?rhythm=off, the rules' timing stays.
+
+const RHYTHM_GRID = 12; // steps per beat
+const RHYTHM_MAX = 6 * RHYTHM_GRID; // bars up to 6 beats
+const RHYTHM_F = 19; // features per event
+let rhythmNet = null;
+
+const rhythmNetReady = (async () => {
+  if (new URLSearchParams(location.search).get('rhythm') === 'off') return;
+  try {
+    const r = await fetch(new URL('ml/model/rhythm-net.json', document.currentScript?.src || location.href));
+    if (!r.ok) return;
+    const json = await r.json();
+    const f32 = (b64) => new Float32Array(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)).buffer);
+    rhythmNet = { layers: json.layers.map((l) => ({ ...l, w: f32(l.w), b: f32(l.b) })) };
+  } catch (e) {
+    console.warn('rhythm net not loaded:', e);
+  }
+})();
+
+// A bar's events: fret numbers grouped by x (within 0.3 string spacings).
+function rhythmEvents(tab, bar) {
+  const sp = tab.spacing;
+  const notes = tab.notes.filter((n) => n.x > bar.x0 && n.x < bar.x1).sort((a, c) => a.x - c.x);
+  const events = [];
+  for (const n of notes) {
+    const last = events[events.length - 1];
+    if (last && n.x - last.x <= 0.3 * sp) {
+      last.notes.push(n);
+      last.x = last.notes.reduce((a, m) => a + m.x, 0) / last.notes.length;
+    } else events.push({ x: n.x, notes: [n] });
+  }
+  return events;
+}
+
+// Features of each event (T x RHYTHM_F), b: the bar's timing info.
+function rhythmFeatures(tab, b, events) {
+  const sp = tab.spacing, W = b.bar.x1 - b.bar.x0, L = b.length, T = events.length;
+  const f = new Float32Array(T * RHYTHM_F);
+  const clip = (v, a, z) => Math.max(a, Math.min(z, v));
+  events.forEach((e, i) => {
+    const prev = i ? events[i - 1].x : b.bar.x0, next = i < T - 1 ? events[i + 1].x : b.bar.x1;
+    const heads = e.notes.map((n) => n.head).filter(Boolean);
+    const onset = Math.min(...e.notes.map((n) => (n.onset ?? b.start) - b.start));
+    const dur = Math.min(...e.notes.map((n) => n.duration ?? 0));
+    const v = [
+      (e.x - b.bar.x0) / W,
+      clip((e.x - prev) / sp, 0, 8) / 8,
+      clip((next - e.x) / sp, 0, 8) / 8,
+      (e.x - prev) / W,
+      (next - e.x) / W,
+      e.notes.length / 6,
+      clip(onset / L, 0, 1),
+      clip(dur / L, 0, 1),
+      heads.length ? 1 : 0,
+      heads.length ? clip(Math.log2(Math.min(...heads.map((h) => h.value || 1))) + 4, 0, 8) / 8 : 0,
+      heads.some((h) => h.dotted) ? 1 : 0,
+      heads.length ? clip(Math.max(...heads.map((h) => h.beams || 0)), 0, 4) / 4 : 0,
+      heads.some((h) => h.stem === 'up') ? 1 : heads.some((h) => h.stem === 'down') ? -1 : 0,
+      b.status === 'tab-only' ? 1 : 0,
+      b.status === 'complete' || b.status === 'repaired' ? 1 : 0,
+      L / 6,
+      T / 32,
+      T > 1 ? i / (T - 1) : 0,
+      Math.max(...e.notes.map((n) => n.string)) / 6,
+    ];
+    f.set(v, i * RHYTHM_F);
+  });
+  return f;
+}
+
+// Forward pass: conv1d layers (kernel k, 'same' padding, dilation d, ReLU)
+// over the events, then a per-event dense layer to RHYTHM_MAX logits.
+// Weights as exported from TensorFlow.js: conv w [k][in][out], dense w [in][out].
+function runRhythmNet(x, T) {
+  let C = RHYTHM_F;
+  for (const Ly of rhythmNet.layers) {
+    const O = Ly.out, y = new Float32Array(T * O);
+    if (Ly.type === 'conv') {
+      const k = Ly.k, d = Ly.dilation || 1, half = (k - 1) >> 1;
+      for (let t = 0; t < T; t++) for (let o = 0; o < O; o++) {
+        let s = Ly.b[o];
+        for (let j = 0; j < k; j++) {
+          const tt = t + (j - half) * d;
+          if (tt < 0 || tt >= T) continue;
+          for (let c = 0; c < C; c++) s += x[tt * C + c] * Ly.w[(j * C + c) * O + o];
+        }
+        y[t * O + o] = s > 0 ? s : 0;
+      }
+    } else {
+      for (let t = 0; t < T; t++) for (let o = 0; o < O; o++) {
+        let s = Ly.b[o];
+        for (let c = 0; c < C; c++) s += x[t * C + c] * Ly.w[c * O + o];
+        y[t * O + o] = Ly.last ? s : s > 0 ? s : 0;
+      }
+    }
+    x = y;
+    C = O;
+  }
+  return x; // logits, T x RHYTHM_MAX
+}
+
+// Strictly rising grid onsets below G with the highest total log-softmax.
+function decodeOnsets(logits, T, G) {
+  const lp = new Float64Array(T * G);
+  for (let t = 0; t < T; t++) {
+    let m = -Infinity;
+    for (let g = 0; g < G; g++) m = Math.max(m, logits[t * RHYTHM_MAX + g]);
+    let z = 0;
+    for (let g = 0; g < G; g++) z += Math.exp(logits[t * RHYTHM_MAX + g] - m);
+    for (let g = 0; g < G; g++) lp[t * G + g] = logits[t * RHYTHM_MAX + g] - m - Math.log(z);
+  }
+  if (T > G) return null;
+  const best = new Float64Array(T * G).fill(-Infinity), from = new Int32Array(T * G);
+  for (let g = 0; g < G; g++) best[g] = lp[g];
+  for (let t = 1; t < T; t++) {
+    let run = -Infinity, arg = -1;
+    for (let g = 1; g < G; g++) {
+      const p = best[(t - 1) * G + g - 1];
+      if (p > run) { run = p; arg = g - 1; }
+      if (run > -Infinity) { best[t * G + g] = run + lp[t * G + g]; from[t * G + g] = arg; }
+    }
+  }
+  let g = 0;
+  for (let k = 1; k < G; k++) if (best[(T - 1) * G + k] > best[(T - 1) * G + g]) g = k;
+  const out = new Array(T);
+  for (let t = T - 1; t >= 0; t--) {
+    out[t] = g;
+    g = from[t * G + g];
+  }
+  return out;
+}
+
+function applyRhythmNet(b) {
+  const L = b.length, G = Math.round(L * RHYTHM_GRID);
+  if (G > RHYTHM_MAX) return;
+  const events = rhythmEvents(b.tab, b.bar);
+  if (!events.length) return;
+  const onsets = decodeOnsets(runRhythmNet(rhythmFeatures(b.tab, b, events), events.length), events.length, G);
+  if (!onsets) return;
+  events.forEach((e, i) => {
+    const t = onsets[i] / RHYTHM_GRID;
+    const next = i + 1 < events.length ? onsets[i + 1] / RHYTHM_GRID : L;
+    for (const n of e.notes) {
+      n.onset = b.start + t;
+      // Tab-only notes last until the next onset; notes with a head keep
+      // their written value unless it would run past the bar.
+      n.duration = n.head ? Math.min(n.duration ?? next - t, L - t) : next - t;
+    }
+  });
+  b.status = 'net';
+}
+
+// ---------------------------------------------------------------------------
 // Timing
 //
 // Per bar, note heads are grouped into events (heads sharing one stem sound
@@ -1671,6 +1839,11 @@ function computeTiming(tabs) {
     start += meter;
     if (b.splits) placeNotationBar(b, meter, events);
     else placeTabOnlyBar(b, meter);
+    // Bars the rules couldn't time exactly: onsets from the rhythm net.
+    // (On held-out PDMX bars the net beats the rules clearly only there:
+    // estimated 78 vs 36 %, tab-only 93 vs 91 %; the rules win on bars they
+    // could time exactly.)
+    if (rhythmNet && (b.status === 'estimated' || b.status === 'tab-only')) applyRhythmNet(b);
   }
 
   // Pass 3: ties.
