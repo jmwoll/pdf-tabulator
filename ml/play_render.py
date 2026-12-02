@@ -76,7 +76,7 @@ def string_for(midi):
     return 6
 
 
-def perform(score, lv, rng, max_secs):
+def perform(score, lv, rng, max_secs, bpm=None):
     bars = score['bars']
     notes = sorted(score['notes'], key=lambda n: (n[0], n[2]))
     # Notes per bar, grouped into events (notes starting together).
@@ -97,7 +97,7 @@ def perform(score, lv, rng, max_secs):
     on = np.unique(np.round([n[0] for n in notes], 6))
     ioi = np.diff(on)
     med = float(np.median(ioi[ioi > 1e-6])) if len(ioi) else 1.0
-    bpm = min(rng.uniform(55, 130), max(40.0, 60 * med / 0.11))
+    bpm = bpm or min(rng.uniform(55, 130), max(40.0, 60 * med / 0.11))
     spb0 = 60 / bpm
     shift = int(rng.choice(SHIFTS)) if rng.random() < lv['shift'] else 0
 

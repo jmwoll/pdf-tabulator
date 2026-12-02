@@ -142,6 +142,7 @@ function analyzeStaffs(ink, staffs, textItems) {
     // signature printed after the row's final bar line.
     const last = s.bars[s.bars.length - 1];
     if (s.bars.length > 1 && last.x1 - last.x0 < 4 * s.spacing && !s.notes.some((n) => n.x > last.x0 && n.x < last.x1)) s.bars.pop();
+    mergeSlivers(s);
     for (const n of s.notes) n.midi = OPEN_STRINGS[n.string - 1] + n.fret;
     if (notation && s.lines[0] - notation.lines[4] < 12 * s.spacing) {
       s.notation = notation;
@@ -291,9 +292,58 @@ function detectBars({ w, dark }, staff) {
     else runs.push({ x0: x, x1: x });
   }
 
+  // 1b. A strum or arpeggio arrow drawn through all strings is no bar line:
+  //     at an end (between the outer two strings or beyond them) it widens
+  //     into an arrowhead that tapers to the tip where it stops, while a bar line keeps its width up
+  //     to the outer string and stops there or runs on (a line joining the
+  //     notation staff, which a tie may cross). Rows on a string line don't count
+  //     (the line is far wider than any arrowhead), and only ink connected to
+  //     the stroke on both sides does, so neither a bar number above the line
+  //     nor a fret number touching it does. Arrows are
+  //     kept as `strokes` (their columns hold no fret digits either).
+  const strokes = [];
+  // Ink connected to the stroke in row y: [left, right] of it beyond the
+  // stroke's columns, or null where the stroke has ended.
+  const sidesAt = (y, r) => {
+    let a = r.x0, b = r.x1;
+    if (![...Array(r.x1 - r.x0 + 1).keys()].some((k) => dark[y * w + r.x0 + k])) return null;
+    while (a > 0 && dark[y * w + a - 1]) a--;
+    while (b < w - 1 && dark[y * w + b + 1]) b++;
+    return [r.x0 - a, b - r.x1];
+  };
+  const h = dark.length / w;
+  const widens = (r, y0, dir) => {
+    const lw = r.x1 - r.x0 + 1;
+    let widened = -1; // last row (steps from y0) where the stroke was wider
+    let widest = 0, lastW = 0; // widest head row, and the last row before the end
+    for (let k = 0; k < 3 * sp; k++) {
+      const y = Math.round(y0 + dir * k);
+      if (y < 0 || y >= h) return false;
+      const sides = sidesAt(y, r);
+      // The stroke ends: an arrow if it had a head that tapers to a tip (fret
+      // numbers touching a bar line on both sides end as wide as they are).
+      if (!sides) return widened >= 0 && lastW <= 0.6 * widest;
+      const [l, rr] = sides, wy = l + lw + rr;
+      if (wy < 1.2 * sp) lastW = wy; // (rows on a string line don't count)
+      // A head widens to both sides (a fret number touching the line, to one).
+      const head = wy > Math.max(2.5 * lw, 0.2 * sp) && wy < 1.2 * sp && Math.min(l, rr) >= Math.max(1, 0.06 * sp, 0.3 * Math.max(l, rr));
+      if (head) {
+        widened = k;
+        widest = Math.max(widest, wy);
+      }
+      else if (widened >= 0 && wy < 1.2 * sp && k - widened > 0.6 * sp) return false; // runs on: a line a tie crossed
+    }
+    return false; // runs on: a line joining another staff
+  };
+  const lines = runs.filter((r) => {
+    const arrow = widens(r, top + 0.6 * sp, -1) || widens(r, bottom - 0.6 * sp, 1);
+    if (arrow) strokes.push(r);
+    return !arrow;
+  });
+
   // 2. Merge runs that sit close together into one (double) bar line.
   const barlines = [];
-  for (const r of runs) {
+  for (const r of lines) {
     const last = barlines[barlines.length - 1];
     if (last && r.x0 - last.x1 < staff.spacing / 2) {
       last.x1 = r.x1;
@@ -355,7 +405,39 @@ function detectBars({ w, dark }, staff) {
     });
   }
   if (bars.length > 1 && bars[0].x1 - bars[0].x0 < 5 * sp) bars.shift();
-  return { barlines, bars };
+  return { barlines, bars, strokes };
+}
+
+// An empty "bar" narrower than 3 string spacings is no bar: something read as
+// a bar line next to a real one (an arrow, a bracket). It joins its
+// neighbour (the next bar; the previous one if it ends a repeat), so it adds
+// no beats nobody plays.
+function mergeSlivers(staff) {
+  const bars = staff.bars;
+  const empty = (b) => !staff.notes.some((n) => n.x > b.x0 && n.x < b.x1);
+  // The row's label area (clef, string names) read as a first bar, because a
+  // line (an arpeggio, say) follows it: empty and much narrower than the
+  // row's other bars. (detectBars drops it when it is very short.)
+  if (bars.length > 2 && empty(bars[0])) {
+    const widths = bars.slice(1).map((b) => b.x1 - b.x0).sort((a, b) => a - b);
+    if (bars[0].x1 - bars[0].x0 < 0.5 * widths[widths.length >> 1]) {
+      bars[1].repeatStart ||= bars[0].repeatStart;
+      (staff.slivers ||= []).push(bars.shift());
+    }
+  }
+  for (let i = 0; i < bars.length && bars.length > 1; i++) {
+    const b = bars[i];
+    if (b.x1 - b.x0 >= 3 * staff.spacing || !empty(b)) continue;
+    if (i + 1 < bars.length && !(b.repeatEnd && i > 0)) {
+      bars[i + 1].x0 = b.x0;
+      bars[i + 1].repeatStart ||= b.repeatStart;
+    } else {
+      bars[i - 1].x1 = b.x1;
+      bars[i - 1].repeatEnd ||= b.repeatEnd;
+    }
+    (staff.slivers ||= []).push(b);
+    bars.splice(i--, 1);
+  }
 }
 
 // Connected ink blobs inside a rectangle (4-connected), where inkAt(x, y)
@@ -431,7 +513,7 @@ function detectFrets({ w, dark }, staff) {
   }
   // Columns covered by bar lines.
   const barCol = new Set();
-  for (const b of staff.barlines) for (let x = b.x0 - 1; x <= b.x1 + 1; x++) barCol.add(x);
+  for (const b of [...staff.barlines, ...staff.strokes]) for (let x = b.x0 - 1; x <= b.x1 + 1; x++) barCol.add(x);
 
   // Rhythm stems (TablEdit and similar hang one below every fret number):
   // vertical ink runs longer than a string spacing with nothing beside them.

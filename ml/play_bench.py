@@ -160,12 +160,15 @@ def truth_fn(label):
     return at, segs
 
 
-def metrics(label, trace):
+def metrics(label, trace, valid=None):
+    """valid(t) -> bool array: score only those times (where the truth is trusted)."""
     t = np.array(trace['t']); c = np.array(trace['beat'])
     at, segs = truth_fn(label)
     truth = at(t)
     t0, t1 = segs[0][0, 0], max(s[-1, 0] for s in segs)
     w = (t >= t0 + 0.3) & (t <= t1)
+    if valid is not None:
+        w &= valid(t)
     e = c[w] - truth[w]
     ae = np.abs(e)
     tw = t[w]

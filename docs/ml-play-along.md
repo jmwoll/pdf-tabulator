@@ -353,3 +353,100 @@ Also next: label the real takes (offline alignment, checked by hand) so they get
 metrics; replace the "accel" column (mean |second difference| of the caret, which mostly
 reflects the caret's per-frame stepping) by jerk on a smoothed trace; render from the true
 MusicXML with the extracted score as the model's input.
+
+## The current follower on real recordings
+
+`ml/play_real.py` runs the (hand-written) follower on real recordings of a tab: the six
+play-along takes in `test/` and ten videos from the local library whose PDF is the tab being
+played (four Kenneth Acoustic fingerstyle arrangements, six Justin Johnson pieces).
+
+**Where the player really is** comes from two independent offline alignments: (1) DTW of
+per-semitone pitch + onset features of the recording against a rendering of the extracted
+score (tuning in cents and capo/shift estimated first; tempo within ½–2× of the reference;
+free start, so talking before the music is skipped; free end, so a take may stop early), and
+(2) the onset alignment `test/take_bench.js` uses (dynamic programming over the whole
+recording). The follower is only scored where the two agree within a beat ("trusted"). On the
+takes they agree for 57–98 % of the time; they find the same tuning and start (within
+0.1 s). These labels are automatic, not checked by hand, and (2) shares the follower's onset
+detector, so the trusted parts may favour the follower a little.
+
+Within 1 beat / more than 4 beats off, over the trusted time, with the tempo the player
+plays at set (setting the app's default 100 instead changes nothing):
+
+| Recording | Trusted | Within 1 beat | > 4 beats off |
+|---|---|---|---|
+| take: Wonderful Tonight (E♭ tuning) | 98 % | 99 % | 0 % |
+| take: Oktober (two takes) | 57 / 94 % | 91 / 87 % | 0 % |
+| take: Un día de noviembre | 80 % | 89 % | 0 % |
+| take: Gymnopédie (two takes) | 69 / 76 % | 55 / 70 % | 12 / 4 % |
+| video: Tears in Heaven | 96 % | 86 % | 4 % |
+| video: Case of Gone | 73 % | 81 % | 4 % |
+| video: Midnight Groove | 84 % | 63 % | 15 % |
+| video: Blues Escape (12 min) | 74 % | 57 % | 15 % |
+| video: Spanish Shadows | 78 % | 46 % | 37 % |
+| video: Wish You Were Here | 92 % | 44 % | 43 % |
+| video: Blackwood Lullaby | 75 % | 41 % | 40 % |
+| video: Numb | 69 % | 32 % | 61 % |
+| video: So Sick | 84 % | 29 % | 71 % |
+| video: Hurt (Musicnotes PDF; the video is another arrangement) | 29 % | 45 % | 31 % |
+
+Takes: 82 % within 1 beat on average; videos: 52 %. Simulated takes (step 1) said 92 % for a
+player "having a good day": they are far too easy, as the onset check already suggested.
+(`sosick_edit.pdf` didn't align: wrong tuning found, 14 % trusted; left out.)
+
+**Why the videos fail: bars that aren't there.** On So Sick, Numb and Wish You Were Here
+the follower is exact for the first 50–170 s, then falls behind and never catches up. The
+extracted scores have more bars than the Guitar Pro files of the same arrangements (So Sick
+81 vs 76, Numb 97 vs 85, Wish You Were Here 83 vs 75; Tears in Heaven 91 vs 91, and that is
+the video that works), and none of the scores has repeats. The extra bars are slivers about
+6 % of a bar wide with no notes, between a bar line and a **strum arrow** (or an arpeggio
+line) drawn through all six strings, which was read as a bar line too: an empty 4-beat bar.
+An arrow in the middle of a bar split it in two. The player passes a sliver in no time; the
+follower expects 4 beats at a steady tempo, won't jump ahead, and loses 4 beats at every
+one. Relaxing the follower's rules barely helped: without the tempo hold the videos got worse
+(44 % instead of 52 %), with a much cheaper jump ahead slightly better (55 %), and So Sick
+and Numb didn't change at all.
+
+**Fixed in the extraction** (`detectBars` / `mergeSlivers` in `app.js`): a full-height
+stroke that widens into a head on both sides and tapers to a tip where it ends (above the
+top string, below the bottom one, or between the outer two strings) is an arrow, not a
+bar line (kept as `staff.strokes`, its columns still hold no fret digits); an empty bar
+narrower than 3 string spacings joins its neighbour; an empty first bar much narrower than
+the row's other bars is the label area (clef) followed by an arpeggio line. The tests that
+keep real bar lines: a bar line joining the notation staff runs on past the widening (a
+tie crossing it), and fret numbers touching a bar line end as wide as they are (no taper).
+Bar counts now match the Guitar Pro files: So Sick 75 vs 76, Numb 85, Wish You Were Here
+75, Tears in Heaven 91. `validate.html`: 9 of 65 PDFs change, rhythm equal or better on all
+(Let Her Go +4 points, Numb, Wish You Were Here +2, others +1 or ±1 duration), recall and
+precision unchanged.
+
+The follower on the videos after the fix (takes unchanged, 82 %):
+
+| Video | Within 1 beat (before → after) | > 4 beats off |
+|---|---|---|
+| So Sick | 29 → **81 %** | 71 → 8 % |
+| Wish You Were Here | 44 → **85 %** | 43 → 0 % |
+| Blackwood Lullaby | 41 → **65 %** | 40 → 11 % |
+| Blues Escape | 57 → 64 % | 15 → 9 % |
+| Tears in Heaven | 86 → 86 % | 4 → 4 % |
+| Case of Gone | 81 → 74 % | 4 → 11 % |
+| Midnight Groove | 63 → 62 % | 15 → 14 % |
+| Spanish Shadows | 46 → 46 % | 37 → 36 % |
+| Numb | 32 → 30 % | 61 → 63 % |
+| Hurt (other arrangement) | 45 → 62 % | 31 → 5 % |
+| **Mean** | **52 → 66 %** | **32 → 16 %** |
+
+Case of Gone's only bar change is correct (a strum arrow that split bar 33); why it lost 7
+points isn't clear yet. Numb now has the right bars but still fails, for a different reason:
+the follower's alignment finds the right place (its final alignment has beat 132.5 at 72 s,
+truth 132), but live it chooses a position behind, because it penalises positions far ahead
+of where its own (too slow, ♩96 vs ♩110) tempo says the player is, and being behind keeps
+the tempo slow. With that penalty much cheaper (`AHEAD` 0.2 → 0.02), Numb goes to 58 % and
+the videos to 70 % (takes 82 → 81 %, Gymnopédie 2 −3, Hurt −11); not changed yet.
+
+Other failures: the tuning shift found wrong (Hurt: −3 vs −1), and the Gymnopédie takes,
+whose onsets are 35–39 % unmatched.
+
+For the ML follower this means: train with extraction errors in the score (empty and split
+bars, missed or extra repeats) and with real-sounding audio, and judge it on these
+recordings, not only on simulated takes.

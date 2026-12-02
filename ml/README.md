@@ -160,3 +160,16 @@ ml/.venv/bin/python ml/play_bench.py bench --tag baseline # follow every take, w
   jump, backward travel and jumps of the caret per minute, mean |acceleration| (beats/s²), and
   whether the tuning shift was found. `--tune '{"BACK": 0}'` passes follower settings, `--tag` names
   the run. Traces are cached in `ml/data/play/traces/<tag>/`.
+
+### Real recordings: `play_real.py`
+
+Runs the follower on real recordings of a tab (takes, videos) listed in
+`ml/data/play/real/manifest.json` (`[{name, pdf, audio, kind}]`, audio as mono 44.1 kHz WAV in
+`ml/data/play/real/<name>.wav`, e.g. `ffmpeg -i video.mp4 -ac 1 -ar 44100 name.wav`). The true
+position comes from two offline alignments (DTW against a rendering of the extracted score, and
+`groundTruth` from `test/take_bench.js`); the follower is scored only where they agree within a beat.
+Recordings, manifest and labels stay in `ml/data/` (not committed).
+
+```bash
+ml/.venv/bin/python ml/play_real.py [--only name,...] [--realign]
+```
