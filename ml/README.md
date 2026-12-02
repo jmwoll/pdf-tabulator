@@ -131,3 +131,75 @@ For comparisons that must not replace the app's net: `train.html?tag=NAME` build
 `ml/data/samples-NAME.bin` and saves `ml/model/digit-net-NAME.json`; adding `&skip=3` trains without
 the restyled source (saved as `digit-net-NAME-skip3.json`; it is still evaluated on it). Load such a
 net in the app or `validate.html` with `?digitnet=digit-net-NAME`.
+
+## Play-along: simulated takes and the follower benchmark
+
+Step 1 of [`docs/ml-play-along.md`](../docs/ml-play-along.md): takes of a guitarist playing a tab,
+rendered from the score the app extracts, with the exact score position at every moment; and a
+benchmark that runs the app's follower (`createFollower`) on them.
+
+```bash
+pip install scipy numba                                   # into ml/.venv; not needed by the app
+ml/.venv/bin/python ml/play_bench.py scores --limit 80    # extract scores (headless Chrome) -> ml/data/play/scores/
+ml/.venv/bin/python ml/play_render.py                     # render takes -> ml/data/play/takes/ (wav + label json)
+ml/.venv/bin/python ml/play_bench.py bench --tag baseline # follow every take, write ml/data/play/bench-baseline.tsv
+```
+
+- `play_bench.py scores` runs the app's pipeline on each PDF (`ml/follow.html` + `ml/follow_data.js`)
+  and stores the notes the play-along follows (repeats played out) with their tab string and fret.
+  Sets: `example` (example_tabs), `test` (test/ PDFs), `pdmx_val`, `lily` (generated LilyPond
+  pieces), `pdmx` (PDMX tab scores).
+- `play_render.py` simulates a player (tempo drift, rubato, jitter, strums; by level also pauses,
+  wrong, missing and extra notes, restarts, skipped bars, legato notes, another tuning) and a guitar
+  (plucked-string synthesis per tab string, notes ring until their string is struck again, body,
+  room, microphone, noise). Three levels: `clean`, `natural`, `hard`. A take's label holds the true
+  position as (time, beat) knots, split into segments where the player jumps, and every sounded note.
+- `play_bench.py bench` runs `followOffline` on each take with the tempo the simulated player set
+  (`bpm_set`; the app's default 100 for 40 % of non-clean takes) and reports mean/median caret error
+  (beats), share within 1 beat, share more than 4 beats off, time to lock on, recovery time after a
+  jump, backward travel and jumps of the caret per minute, mean |acceleration| (beats/s²), and
+  whether the tuning shift was found. `--tune '{"BACK": 0}'` passes follower settings, `--tag` names
+  the run. Traces are cached in `ml/data/play/traces/<tag>/`.
+
+### Real recordings: `play_real.py`
+
+Runs the follower on real recordings of a tab (takes, videos) listed in
+`ml/data/play/real/manifest.json` (`[{name, pdf, audio, kind}]`, audio as mono 44.1 kHz WAV in
+`ml/data/play/real/<name>.wav`, e.g. `ffmpeg -i video.mp4 -ac 1 -ar 44100 name.wav`). The true
+position comes from two offline alignments (DTW against a rendering of the extracted score, and
+`groundTruth` from `test/take_bench.js`); the follower is scored only where they agree within a beat.
+Recordings, manifest and labels stay in `ml/data/` (not committed).
+
+```bash
+ml/.venv/bin/python ml/play_real.py [--only name,...] [--realign]
+```
+
+### Hand review of real labels: `review.js`
+
+`python3 ml/serve.py 8769`, then open `http://localhost:8769/index.html?review=<name>` (a name from the
+manifest). The recording plays with the caret at the automatic truth; click where the player really is to
+correct it (Space play/pause, ←/→ 5 s, Backspace undo), Save writes `ml/data/play/real/<name>.review.json`.
+`play_real.py` and `play_calibrate.py` use a saved review instead of the automatic alignments.
+
+### Calibrating the simulation: `play_calibrate.py`
+
+Renders simulated takes of the same pieces as the real recordings (their tempo and tuning) and compares
+real and simulated: share of unmatched onsets, onsets per score event, and the follower's accuracy.
+`--level`, `--takes`, `--tag`, `--only take|video`, `--set '{"room": [0.4, 0.9]}'` (level overrides).
+The levels and what each rate means are documented at `LEVELS` in `play_render.py`.
+
+## Onset net (play-along)
+
+A small net that hears note onsets and pitches for the play-along follower, trained on simulated takes
+(details and results: `docs/ml-play-along.md`, "Plan step 2").
+
+```bash
+ml/.venv/bin/python ml/play_bench.py scores --sets pdmx_train,lily_train,lily2   # training pieces (not in the benchmark)
+ml/.venv/bin/python ml/onset_data.py --takes 2       # simulated takes -> ml/data/play/onset/*.npz (features + labels)
+ml/.venv/bin/python ml/onset_train.py --steps 20000  # -> ml/model/onset-net.onnx (+ .json with held-out scores)
+ml/.venv/bin/python ml/play_bench.py bench --net --tag net   # simulated benchmark with the net
+ml/.venv/bin/python ml/play_real.py --net                    # real recordings with the net
+```
+
+`ml/onset_features.py` computes the net's input exactly as the app's analyzer does (`f.fb`). In the page,
+`followOfflineNet(score, audioBuffer, options)` runs the follower with the net (`followTake(..., { net: true })`).

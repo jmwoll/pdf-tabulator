@@ -142,6 +142,7 @@ function analyzeStaffs(ink, staffs, textItems) {
     // signature printed after the row's final bar line.
     const last = s.bars[s.bars.length - 1];
     if (s.bars.length > 1 && last.x1 - last.x0 < 4 * s.spacing && !s.notes.some((n) => n.x > last.x0 && n.x < last.x1)) s.bars.pop();
+    mergeSlivers(s);
     for (const n of s.notes) n.midi = OPEN_STRINGS[n.string - 1] + n.fret;
     if (notation && s.lines[0] - notation.lines[4] < 12 * s.spacing) {
       s.notation = notation;
@@ -291,9 +292,58 @@ function detectBars({ w, dark }, staff) {
     else runs.push({ x0: x, x1: x });
   }
 
+  // 1b. A strum or arpeggio arrow drawn through all strings is no bar line:
+  //     at an end (between the outer two strings or beyond them) it widens
+  //     into an arrowhead that tapers to the tip where it stops, while a bar line keeps its width up
+  //     to the outer string and stops there or runs on (a line joining the
+  //     notation staff, which a tie may cross). Rows on a string line don't count
+  //     (the line is far wider than any arrowhead), and only ink connected to
+  //     the stroke on both sides does, so neither a bar number above the line
+  //     nor a fret number touching it does. Arrows are
+  //     kept as `strokes` (their columns hold no fret digits either).
+  const strokes = [];
+  // Ink connected to the stroke in row y: [left, right] of it beyond the
+  // stroke's columns, or null where the stroke has ended.
+  const sidesAt = (y, r) => {
+    let a = r.x0, b = r.x1;
+    if (![...Array(r.x1 - r.x0 + 1).keys()].some((k) => dark[y * w + r.x0 + k])) return null;
+    while (a > 0 && dark[y * w + a - 1]) a--;
+    while (b < w - 1 && dark[y * w + b + 1]) b++;
+    return [r.x0 - a, b - r.x1];
+  };
+  const h = dark.length / w;
+  const widens = (r, y0, dir) => {
+    const lw = r.x1 - r.x0 + 1;
+    let widened = -1; // last row (steps from y0) where the stroke was wider
+    let widest = 0, lastW = 0; // widest head row, and the last row before the end
+    for (let k = 0; k < 3 * sp; k++) {
+      const y = Math.round(y0 + dir * k);
+      if (y < 0 || y >= h) return false;
+      const sides = sidesAt(y, r);
+      // The stroke ends: an arrow if it had a head that tapers to a tip (fret
+      // numbers touching a bar line on both sides end as wide as they are).
+      if (!sides) return widened >= 0 && lastW <= 0.6 * widest;
+      const [l, rr] = sides, wy = l + lw + rr;
+      if (wy < 1.2 * sp) lastW = wy; // (rows on a string line don't count)
+      // A head widens to both sides (a fret number touching the line, to one).
+      const head = wy > Math.max(2.5 * lw, 0.2 * sp) && wy < 1.2 * sp && Math.min(l, rr) >= Math.max(1, 0.06 * sp, 0.3 * Math.max(l, rr));
+      if (head) {
+        widened = k;
+        widest = Math.max(widest, wy);
+      }
+      else if (widened >= 0 && wy < 1.2 * sp && k - widened > 0.6 * sp) return false; // runs on: a line a tie crossed
+    }
+    return false; // runs on: a line joining another staff
+  };
+  const lines = runs.filter((r) => {
+    const arrow = widens(r, top + 0.6 * sp, -1) || widens(r, bottom - 0.6 * sp, 1);
+    if (arrow) strokes.push(r);
+    return !arrow;
+  });
+
   // 2. Merge runs that sit close together into one (double) bar line.
   const barlines = [];
-  for (const r of runs) {
+  for (const r of lines) {
     const last = barlines[barlines.length - 1];
     if (last && r.x0 - last.x1 < staff.spacing / 2) {
       last.x1 = r.x1;
@@ -355,7 +405,39 @@ function detectBars({ w, dark }, staff) {
     });
   }
   if (bars.length > 1 && bars[0].x1 - bars[0].x0 < 5 * sp) bars.shift();
-  return { barlines, bars };
+  return { barlines, bars, strokes };
+}
+
+// An empty "bar" narrower than 3 string spacings is no bar: something read as
+// a bar line next to a real one (an arrow, a bracket). It joins its
+// neighbour (the next bar; the previous one if it ends a repeat), so it adds
+// no beats nobody plays.
+function mergeSlivers(staff) {
+  const bars = staff.bars;
+  const empty = (b) => !staff.notes.some((n) => n.x > b.x0 && n.x < b.x1);
+  // The row's label area (clef, string names) read as a first bar, because a
+  // line (an arpeggio, say) follows it: empty and much narrower than the
+  // row's other bars. (detectBars drops it when it is very short.)
+  if (bars.length > 2 && empty(bars[0])) {
+    const widths = bars.slice(1).map((b) => b.x1 - b.x0).sort((a, b) => a - b);
+    if (bars[0].x1 - bars[0].x0 < 0.5 * widths[widths.length >> 1]) {
+      bars[1].repeatStart ||= bars[0].repeatStart;
+      (staff.slivers ||= []).push(bars.shift());
+    }
+  }
+  for (let i = 0; i < bars.length && bars.length > 1; i++) {
+    const b = bars[i];
+    if (b.x1 - b.x0 >= 3 * staff.spacing || !empty(b)) continue;
+    if (i + 1 < bars.length && !(b.repeatEnd && i > 0)) {
+      bars[i + 1].x0 = b.x0;
+      bars[i + 1].repeatStart ||= b.repeatStart;
+    } else {
+      bars[i - 1].x1 = b.x1;
+      bars[i - 1].repeatEnd ||= b.repeatEnd;
+    }
+    (staff.slivers ||= []).push(b);
+    bars.splice(i--, 1);
+  }
 }
 
 // Connected ink blobs inside a rectangle (4-connected), where inkAt(x, y)
@@ -431,7 +513,7 @@ function detectFrets({ w, dark }, staff) {
   }
   // Columns covered by bar lines.
   const barCol = new Set();
-  for (const b of staff.barlines) for (let x = b.x0 - 1; x <= b.x1 + 1; x++) barCol.add(x);
+  for (const b of [...staff.barlines, ...staff.strokes]) for (let x = b.x0 - 1; x <= b.x1 + 1; x++) barCol.add(x);
 
   // Rhythm stems (TablEdit and similar hang one below every fret number):
   // vertical ink runs longer than a string spacing with nothing beside them.
@@ -1653,6 +1735,20 @@ let rhythmNet = null; // { session } once the ONNX model is loaded
 const RHYTHM_MODEL = 'ml/model/rhythm-net.onnx';
 const ORT_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.19.2/dist/';
 
+// onnxruntime-web (WebAssembly), loaded only when there is a model to run.
+async function loadOrt() {
+  if (typeof ort === 'undefined') {
+    await new Promise((res, rej) => {
+      const s = document.createElement('script');
+      s.src = ORT_CDN + 'ort.min.js';
+      s.onload = res;
+      s.onerror = () => rej(new Error('could not load onnxruntime-web'));
+      document.head.appendChild(s);
+    });
+  }
+  ort.env.wasm.wasmPaths = ORT_CDN;
+}
+
 const rhythmNetReady = (async () => {
   if (new URLSearchParams(location.search).get('rhythm') === 'off') return;
   try {
@@ -1661,17 +1757,7 @@ const rhythmNetReady = (async () => {
     const r = await fetch(new URL(file, document.currentScript?.src || location.href));
     if (!r.ok) return;
     const model = new Uint8Array(await r.arrayBuffer());
-    // onnxruntime-web (WebAssembly), loaded only when there is a model.
-    if (typeof ort === 'undefined') {
-      await new Promise((res, rej) => {
-        const s = document.createElement('script');
-        s.src = ORT_CDN + 'ort.min.js';
-        s.onload = res;
-        s.onerror = () => rej(new Error('could not load onnxruntime-web'));
-        document.head.appendChild(s);
-      });
-    }
-    ort.env.wasm.wasmPaths = ORT_CDN;
+    await loadOrt();
     rhythmNet = { session: await ort.InferenceSession.create(model, { executionProviders: ['wasm'] }) };
   } catch (e) {
     console.warn('rhythm net not loaded:', e);
@@ -2282,7 +2368,9 @@ function createPlayer() {
 
   function ensureAudio() {
     if (!audio) {
-      audio = new AudioContext();
+      // 44.1 kHz whatever the device's rate (the browser resamples): the onset
+      // net was trained on frames of 512 samples at 44.1 kHz.
+      audio = new AudioContext({ sampleRate: 44100 });
       const comp = audio.createDynamicsCompressor();
       out = audio.createGain();
       out.gain.value = 0.8;
@@ -2461,7 +2549,10 @@ function createPlayer() {
 
   // Play-along: listen to the player (microphone) and follow the score.
   // For trying it out without a guitar, ?listen=<audio file URL> plays that
-  // file and listens to it instead.
+  // file and listens to it instead. review: { url, beatAt(t), onClick(beat,
+  // t), status(t, beat) } plays a recording with the caret where beatAt says
+  // (no follower; the clock is the recording's, so it can be paused and
+  // sought), and hands clicks on the page to onClick (ml/review.js).
   let along = null; // { stream, nodes, follower, ... } while listening
   const TAP = `class Tap extends AudioWorkletProcessor {
     process(inputs) {
@@ -2477,14 +2568,19 @@ function createPlayer() {
   registerProcessor('tap', Tap);`;
   let tapLoaded = false;
 
-  async function startAlong() {
+  async function startAlong(review = null) {
     halt();
     ensureAudio();
-    const testFile = new URLSearchParams(location.search).get('listen');
+    const testFile = review ? review.url : new URLSearchParams(location.search).get('listen');
     ui.along.textContent = '■ Stop';
     ui.status.textContent = testFile ? 'Listening to the test file…' : 'Allow the microphone…';
-    const session = { nodes: [] };
+    const session = { nodes: [], review };
     along = session;
+    // The onset net (default; ?onsets=flux for the spectral-flux detector):
+    // loaded while the microphone is asked for; without it, flux.
+    const netReady = review || new URLSearchParams(location.search).get('onsets') === 'flux'
+      ? Promise.resolve(false)
+      : loadOnsetNet().then(() => true, (e) => (console.warn('onset net not loaded, using flux:', e), false));
     try {
       if (!tapLoaded) {
         await audio.audioWorklet.addModule(URL.createObjectURL(new Blob([TAP], { type: 'text/javascript' })));
@@ -2510,7 +2606,11 @@ function createPlayer() {
       session.nodes.push(source, tap, mute);
 
       const analyzer = createAnalyzer(audio.sampleRate);
-      const follower = createFollower(playAlongEvents(score), { bpm: bpm(), beatsPerBar: score.beatsPerBar || 4 });
+      const useNet = await netReady;
+      if (along !== session) return stopSession(session);
+      const follower = review
+        ? { onFrame() {}, beatAt: review.beatAt, state: { started: true, done: false, spb: 0.6, onsets: [], idx: -1, anchorTime: 0, shift: 0 } }
+        : createFollower(playAlongEvents(score), { bpm: bpm(), beatsPerBar: score.beatsPerBar || 4, net: useNet });
       session.follower = follower;
       let samples = 0, wall = performance.now();
       // Diagnostics: keep the raw input (so a take can be replayed offline
@@ -2520,11 +2620,9 @@ function createPlayer() {
       lastTake = { chunks: session.chunks, sampleRate: audio.sampleRate };
       let nOnsets = 0, lastIdx = -1;
       const name = (m) => 'C C#D D#E F F#G G#A A#B '.substr((m % 12) * 2, 2).trim() + (Math.floor(m / 12) - 1);
-      tap.port.onmessage = (e) => {
-        session.chunks.push(e.data);
-        samples += e.data.length;
-        wall = performance.now();
-        for (const f of analyzer.push(e.data)) {
+      const hear = (f) => {
+        if (along !== session) return;
+        {
           follower.onFrame(f);
           const st = follower.state;
           for (; nOnsets < st.onsets.length; nOnsets++) {
@@ -2538,21 +2636,33 @@ function createPlayer() {
           }
         }
       };
+      // With the net, frames reach the follower once the net has seen them
+      // (a few frames later); without it, right away.
+      const feed = useNet ? createOnsetStream(hear) : { push: hear };
+      session.feed = feed;
+      tap.port.onmessage = (e) => {
+        session.chunks.push(e.data);
+        samples += e.data.length;
+        wall = performance.now();
+        for (const f of analyzer.push(e.data)) feed.push(f);
+      };
       // Caret: where the follower thinks the player is (it glides by itself).
       let shown = 0;
       seg = 0;
       row = null;
       const tick = () => {
-        const t = samples / audio.sampleRate + (performance.now() - wall) / 1000;
+        const t = review ? session.element.currentTime : samples / audio.sampleRate + (performance.now() - wall) / 1000;
         shown = follower.beatAt(t);
         pos = shown;
         draw(shown);
         const st = follower.state;
-        ui.status.textContent = !st.started
+        ui.status.textContent = review
+          ? review.status(t, shown)
+          : !st.started
           ? 'Listening — start playing…'
           : st.done
             ? 'Done.'
-            : `Following ♩ ≈ ${Math.round(60 / st.spb)}`;
+            : `Following ♩ ≈ ${Math.round(60 / st.spb)}${useNet ? '' : ' (flux)'}`;
         if (st.done && shown >= score.playedBeats - 0.01) return stopAlong(false);
         session.frame = requestAnimationFrame(tick);
       };
@@ -2594,7 +2704,7 @@ function createPlayer() {
   // Click a bar to play from there (from the clicked spot within the bar).
   pagesEl.addEventListener('click', (e) => {
     const pageEl = e.target.closest('.page');
-    if (!score || !pageEl || along) return; // play-along always follows from the start
+    if (!score || !pageEl || (along && !along.review)) return; // play-along always follows from the start
     const pageNo = score.pages.findIndex((p) => p.pageEl === pageEl);
     const page = score.pages[pageNo];
     const r = pageEl.getBoundingClientRect();
@@ -2606,6 +2716,7 @@ function createPlayer() {
     let k = 1;
     while (k < p.length - 1 && p[k][1] <= x) k++;
     const local = p[k - 1][0] + ((x - p[k - 1][1]) / Math.max(p[k][1] - p[k - 1][1], 1e-6)) * (p[k][0] - p[k - 1][0]);
+    if (along) return along.review.onClick(entry.start + local, along.element.currentTime);
     // Start on the note at or just before the click.
     const onsets = p.map((q) => q[0]).filter((t) => t <= local + 1e-6);
     seg = score.timeline.indexOf(entry);
@@ -2617,7 +2728,9 @@ function createPlayer() {
     load,
     stop,
     // For testing: the follower's state and the caret position while listening.
-    alongInfo: () => along && { caretBeat: pos, fileTime: along.element?.currentTime, state: along.follower?.state },
+    alongInfo: () => along && { caretBeat: pos, fileTime: along.element?.currentTime, state: along.follower?.state, net: along.feed?.stats },
+    // Review a recording (ml/review.js); resolves to the session ({ element }) or null.
+    review: (opts) => startAlong(opts).then(() => along),
   };
 }
 
@@ -2634,6 +2747,7 @@ function createPlayer() {
 //   - rms: loudness, to tell playing from silence.
 
 const LISTEN_N = 4096, LISTEN_HOP = 512;
+const FB_LO = 38, FB_N = 124; // onset-net bands: MIDI 38 up, two per semitone
 
 function fft(re, im) {
   const n = re.length;
@@ -2674,6 +2788,25 @@ function createAnalyzer(sampleRate) {
   for (let k = lo; k <= hi; k++) binMidi[k] = Math.round(69 + 12 * Math.log2((k * sampleRate) / N / 440));
   const HARM = [0, 12, 19, 24, 28, 31]; // semitones to harmonics 1..6
   const frames = [];
+  // Bands for the onset net (ml/onset_features.py computes the same): FB_N
+  // bands, two per semitone from MIDI 38, each a triangle in cents over the
+  // FFT bins (at least as wide as the bins are there), normalized to sum 1.
+  const fbBands = [];
+  for (let b = 0; b < FB_N; b++) {
+    const fc = 440 * 2 ** ((FB_LO + b / 2 - 69) / 12);
+    const ks = [], ws = [];
+    for (let k = lo; k <= hi; k++) {
+      const f = (k * sampleRate) / N;
+      const d = Math.abs(1200 * Math.log2(f / fc));
+      const width = Math.max(50, 1200 * Math.log2((f + sampleRate / N) / f));
+      if (d < width) {
+        ks.push(k);
+        ws.push(1 - d / width);
+      }
+    }
+    const sum = ws.reduce((x, y) => x + y, 0) || 1;
+    fbBands.push({ ks, ws: ws.map((w) => w / sum) });
+  }
 
   function frame() {
     for (let i = 0; i < N; i++) {
@@ -2685,9 +2818,11 @@ function createAnalyzer(sampleRate) {
     fft(re, im);
     const log = new Float32Array(N / 2);
     const semis = new Float32Array(128);
+    const mags = new Float64Array(hi + 1);
     let flux = 0;
     for (let k = lo; k <= hi; k++) {
       const mag = Math.hypot(re[k], im[k]);
+      mags[k] = mag;
       log[k] = Math.log1p(100 * mag);
       if (prevLog) flux += Math.max(0, log[k] - prevLog[k]);
       const m = binMidi[k];
@@ -2700,8 +2835,15 @@ function createAnalyzer(sampleRate) {
       for (let h = 0; h < HARM.length; h++) if (m + HARM[h] < 128) s += semis[m + HARM[h]] * 0.8 ** h;
       sal[m] = s;
     }
+    const fb = new Float32Array(FB_N);
+    for (let b = 0; b < FB_N; b++) {
+      const { ks, ws } = fbBands[b];
+      let v = 0;
+      for (let i = 0; i < ks.length; i++) v += ws[i] * mags[ks[i]];
+      fb[b] = Math.log1p(100 * v);
+    }
     // Frame time: the center of the window.
-    frames.push({ t: (total - N / 2) / sampleRate, flux, rms: Math.sqrt(energy / HOP), sal });
+    frames.push({ t: (total - N / 2) / sampleRate, flux, rms: Math.sqrt(energy / HOP), sal, fb });
   }
 
   // Feed samples; returns the frames completed by them.
@@ -2761,7 +2903,7 @@ function playAlongEvents(score) {
   return events;
 }
 
-function createFollower(events, { bpm = 100, beatsPerBar = 4, tune = {} } = {}) {
+function createFollower(events, { bpm = 100, beatsPerBar = 4, tune = {}, net = false } = {}) {
   const bpb = beatsPerBar;
   const st = {
     idx: -1, // the event the player is at
@@ -2793,6 +2935,13 @@ function createFollower(events, { bpm = 100, beatsPerBar = 4, tune = {} } = {}) 
     }
     const v = (k) => (k >= 0 && k < 128 ? Math.max(newSal[k] / maxNew, (0.35 * sal[k]) / max) : 0);
     return Float32Array.from({ length: 128 }, (_, m) => Math.min(1, Math.max(v(m), 0.5 * v(m - 12), 0.5 * v(m + 12)) * 1.5));
+  }
+  // With the onset net (net: frames carry f.net = { on, fr, g }): its
+  // probabilities are the evidence as they are, a note just started (on) or
+  // still sounding (fr, a little credit), octave slips half.
+  function netFit(newOn, fr) {
+    const v = (k) => (k >= 0 && k < 128 ? Math.max(newOn[k], 0.35 * fr[k]) : 0);
+    return Float32Array.from({ length: 128 }, (_, m) => Math.min(1, Math.max(v(m), 0.5 * v(m - 12), 0.5 * v(m + 12))));
   }
   const pitchMatch = (fit, midis, shift) => {
     let sum = 0;
@@ -2830,7 +2979,10 @@ function createFollower(events, { bpm = 100, beatsPerBar = 4, tune = {} } = {}) 
   // Measured over the last WINDOW s of the alignment (one step is too short
   // to tell an eighth from a quarter), as long as the player kept playing
   // (no gap over PAUSE s between those matches: a real pause is free).
-  const { FAST = 2.2, SLACK = 0.15, RUSH = 2, SLOW = 1.5, PAUSE = 1.2, WINDOW = 2, DRAG = 1 } = tune;
+  // With the onset net the evidence is good enough to let the alignment move
+  // on: no drag penalty (it kept the follower stuck behind after a wrong early
+  // tempo, e.g. a pickup extracted a bar too long), and see AHEAD below.
+  const { FAST = 2.2, SLACK = 0.15, RUSH = 2, SLOW = 1.5, PAUSE = 1.2, WINDOW = 2, DRAG = net ? 0 : 1 } = tune;
   function rush(prev, t, beat) {
     if (!prev) return 0;
     const dt = t - prev.t, db = beat - prev.beat;
@@ -2884,7 +3036,7 @@ function createFollower(events, { bpm = 100, beatsPerBar = 4, tune = {} } = {}) 
   // behind, up to CATCH_MAX; ahead by WAIT beats it stops; it goes back only
   // after being over BACK_AFTER_BEATS ahead for BACK_AFTER_S seconds.
   const {
-    BACK = 0.3, AHEAD = 0.2, AHEAD_FREE = 2,
+    BACK = 0.3, AHEAD = net ? 0.02 : 0.2, AHEAD_FREE = 2, // (net: jumping ahead is cheap)
     CATCH = 2, CATCH_MAX = 3, WAIT = 0.5, BACK_AFTER_BEATS = 2, BACK_AFTER_S = 1.5,
   } = tune;
   function tempoOf(node) {
@@ -2919,7 +3071,7 @@ function createFollower(events, { bpm = 100, beatsPerBar = 4, tune = {} } = {}) 
   function decide(onset, newSal, sal) {
     if (onset.t < 0.25) return; // opening the microphone can pop
     let bestRow = null, bestJ = 0, bestVal = -Infinity;
-    const fit = pitchFit(newSal, sal);
+    const fit = net ? netFit(newSal, sal) : pitchFit(newSal, sal);
     // Players move forward, steadily. Once following, an alignment that ends
     // behind the current position, or far beyond where the tempo says the
     // player can be by now, has to win by a margin that grows with the
@@ -2957,7 +3109,42 @@ function createFollower(events, { bpm = 100, beatsPerBar = 4, tune = {} } = {}) 
     if (st.idx === M - 1) st.done = true;
   }
 
+  // Onsets from the net: a peak of g over NET_THR (50 ms apart at least),
+  // judged NET_WAIT frames later: the pitches that started around it (on, the
+  // largest over the frame before to the frame after) and that sound (fr, two
+  // frames on).
+  const { NET_THR = 0.5, NET_WAIT = 3 } = tune;
+  function netFrame(f) {
+    frameNo++;
+    hist.push(f);
+    if (hist.length > 32) hist.shift();
+    if (f.rms > GATE) st.lastSound = f.t;
+    if (hist.length >= 3) {
+      const [a, b, c] = hist.slice(-3);
+      if (b.net.g > NET_THR && b.net.g >= a.net.g && b.net.g > c.net.g && b.t - lastOnset > 0.05) {
+        lastOnset = b.t;
+        const o = { t: b.t, frame: frameNo - 1, flux: b.net.g };
+        st.onsets.push(o);
+        pending.push(o);
+      }
+    }
+    while (pending.length && frameNo - pending[0].frame >= NET_WAIT) {
+      const o = pending.shift();
+      const i = hist.findIndex((h) => h.t >= o.t);
+      if (i < 0) continue;
+      const newOn = new Float32Array(128), fr = new Float32Array(128);
+      for (let j = Math.max(0, i - 1); j <= Math.min(hist.length - 1, i + 1); j++) {
+        for (let p = 0; p < ONSET_P_N; p++) newOn[ONSET_P_LO + p] = Math.max(newOn[ONSET_P_LO + p], hist[j].net.on[p]);
+      }
+      const later = hist[Math.min(hist.length - 1, i + 2)];
+      for (let p = 0; p < ONSET_P_N; p++) fr[ONSET_P_LO + p] = later.net.fr[p];
+      o.newSal = newOn; o.sal = fr; // (kept for offline analysis)
+      if (!st.done) decide(o, newOn, fr);
+    }
+  }
+
   function onFrame(f) {
+    if (net) return netFrame(f);
     frameNo++;
     hist.push(f);
     if (hist.length > 32) hist.shift();
@@ -3043,7 +3230,9 @@ function createFollower(events, { bpm = 100, beatsPerBar = 4, tune = {} } = {}) 
   const cur = { beat: 0, t: null, behindSince: null };
   function beatAt(t) {
     const target = targetAt(t);
-    const dt = cur.t === null ? 0 : Math.min(0.1, Math.max(0, t - cur.t));
+    // (Up to 0.5 s per call: a busy or hidden page may draw only a few frames
+    // a second, and the caret must still keep up; CATCH_MAX bounds its speed.)
+    const dt = cur.t === null ? 0 : Math.min(0.5, Math.max(0, t - cur.t));
     cur.t = t;
     if (!st.started) return (cur.beat = 0);
     const v = 1 / st.spb; // beats per second
@@ -3064,6 +3253,119 @@ function createFollower(events, { bpm = 100, beatsPerBar = 4, tune = {} } = {}) 
   }
 
   return { onFrame, beatAt, targetAt, state: st };
+}
+
+// ---------------------------------------------------------------------------
+// The onset net (ml/onset_train.py): from the analyzer's bands (f.fb), per
+// frame: a note of each pitch starts (on), sounds (fr), some note starts (g).
+// It looks ONSET_LOOKAHEAD frames ahead. Loaded on demand (?onsets=net, or
+// followOfflineNet).
+const ONSET_MODEL = 'ml/model/onset-net.onnx';
+const APP_URL = document.currentScript?.src || location.href; // model paths are relative to app.js
+const ONSET_P_LO = 36, ONSET_P_N = 60, ONSET_LOOKAHEAD = 2, ONSET_CONTEXT = 40;
+let onsetNet = null;
+async function loadOnsetNet(file = ONSET_MODEL) {
+  if (onsetNet?.file === file) return onsetNet;
+  const r = await fetch(new URL(file, APP_URL));
+  if (!r.ok) throw new Error(`no onset net at ${file}`);
+  await loadOrt();
+  const session = await ort.InferenceSession.create(new Uint8Array(await r.arrayBuffer()), { executionProviders: ['wasm'] });
+  // The first run sets things up (over a second): do it now, not mid-song.
+  await session.run({ x: new ort.Tensor('float32', new Float32Array(50 * FB_N), [1, 50, FB_N]) });
+  onsetNet = { file, session };
+  return onsetNet;
+}
+
+// The net over a list of band frames, in chunks (each with ONSET_CONTEXT
+// frames before it and ONSET_LOOKAHEAD after: the same as one long run).
+// Returns { on, fr: Float32Array(T * ONSET_P_N), g: Float32Array(T) }.
+async function runOnsetNet(fbs, chunk = 1024) {
+  const T = fbs.length, out = { on: new Float32Array(T * ONSET_P_N), fr: new Float32Array(T * ONSET_P_N), g: new Float32Array(T) };
+  for (let s = 0; s < T; s += chunk) {
+    const e = Math.min(T, s + chunk), a = Math.max(0, s - ONSET_CONTEXT), b = Math.min(T, e + ONSET_LOOKAHEAD);
+    const x = new Float32Array((b - a) * FB_N);
+    for (let k = a; k < b; k++) x.set(fbs[k], (k - a) * FB_N);
+    const r = await onsetNet.session.run({ x: new ort.Tensor('float32', x, [1, b - a, FB_N]) });
+    out.on.set(r.on.data.subarray((s - a) * ONSET_P_N, (e - a) * ONSET_P_N), s * ONSET_P_N);
+    out.fr.set(r.fr.data.subarray((s - a) * ONSET_P_N, (e - a) * ONSET_P_N), s * ONSET_P_N);
+    out.g.set(r.g.data.subarray(s - a, e - a), s);
+  }
+  return out;
+}
+
+// Live: frames get the net's output as they come in, STEP at a time (each run
+// sees up to ONSET_CONTEXT frames before and ONSET_LOOKAHEAD after them, so the
+// result is the same as offline), and are handed on in order. About 3 ms of
+// compute per 4 frames (46 ms of audio): ~0.6 ms per run plus 63 us per frame.
+function createOnsetStream(deliver, STEP = 4) {
+  const buf = []; // buf[i] is frame base + i
+  let base = 0, next = 0, busy = false;
+  const stats = { runs: 0, ms: 0, frames: 0, maxMs: 0 };
+  async function pump() {
+    if (busy) return;
+    busy = true;
+    try {
+      while (base + buf.length - next >= STEP + ONSET_LOOKAHEAD) {
+        const s = next, e = next + STEP, a = Math.max(base, s - ONSET_CONTEXT), b = e + ONSET_LOOKAHEAD;
+        const x = new Float32Array((b - a) * FB_N);
+        for (let k = a; k < b; k++) x.set(buf[k - base].fb, (k - a) * FB_N);
+        const t0 = performance.now();
+        const r = await onsetNet.session.run({ x: new ort.Tensor('float32', x, [1, b - a, FB_N]) });
+        const ms = performance.now() - t0;
+        stats.runs++;
+        stats.ms += ms;
+        stats.maxMs = Math.max(stats.maxMs, ms);
+        stats.frames += STEP;
+        for (let k = s; k < e; k++) {
+          const j = k - a;
+          const f = buf[k - base];
+          f.net = { on: r.on.data.slice(j * ONSET_P_N, (j + 1) * ONSET_P_N), fr: r.fr.data.slice(j * ONSET_P_N, (j + 1) * ONSET_P_N), g: r.g.data[j] };
+          deliver(f);
+        }
+        next = e;
+        if (next - base > 4 * ONSET_CONTEXT) {
+          const drop = next - base - ONSET_CONTEXT;
+          buf.splice(0, drop);
+          base += drop;
+        }
+      }
+    } finally {
+      busy = false;
+    }
+  }
+  return { push: (f) => (buf.push(f), pump()), stats };
+}
+
+// followOffline with the onset net. Live, the net's output for a frame exists
+// only once ONSET_LOOKAHEAD more frames have come in, so the follower gets
+// each frame that much later here too.
+async function followOfflineNet(score, audioBuffer, options = {}) {
+  await loadOnsetNet(options.model);
+  const events = playAlongEvents(score);
+  const follower = createFollower(events, { beatsPerBar: score.beatsPerBar || 4, ...options, net: true });
+  const analyzer = createAnalyzer(audioBuffer.sampleRate);
+  const chans = Array.from({ length: audioBuffer.numberOfChannels }, (_, c) => audioBuffer.getChannelData(c));
+  const frames = [], nows = [];
+  const BLOCK = 128;
+  for (let i = 0; i < chans[0].length; i += BLOCK) {
+    const n = Math.min(BLOCK, chans[0].length - i);
+    const mono = new Float32Array(n);
+    for (const ch of chans) for (let k = 0; k < n; k++) mono[k] += ch[i + k] / chans.length;
+    for (const f of analyzer.push(mono)) {
+      frames.push(f);
+      nows.push((i + n) / audioBuffer.sampleRate);
+    }
+  }
+  const o = await runOnsetNet(frames.map((f) => f.fb));
+  const trace = [];
+  for (let k = 0; k < frames.length; k++) {
+    const f = frames[k];
+    f.net = { on: o.on.subarray(k * ONSET_P_N, (k + 1) * ONSET_P_N), fr: o.fr.subarray(k * ONSET_P_N, (k + 1) * ONSET_P_N), g: o.g[k] };
+    follower.onFrame(f);
+    const now = nows[Math.min(frames.length - 1, k + ONSET_LOOKAHEAD)];
+    trace.push({ t: now, beat: follower.beatAt(now) });
+  }
+  return { events, follower, trace, net: o };
 }
 
 // Runs the whole follower on decoded audio, faster than real time (testing).
@@ -3150,4 +3452,12 @@ function drawOverlay(w, h, staffs, firstBar) {
     }
   }
   return overlay;
+}
+
+// Dev tool: ?review=<name> reviews the true position of a real recording
+// (ml/review.js; needs ml/serve.py to save).
+if (new URLSearchParams(location.search).has('review')) {
+  const s = document.createElement('script');
+  s.src = 'ml/review.js';
+  document.body.appendChild(s);
 }
