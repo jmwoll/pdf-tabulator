@@ -1347,6 +1347,15 @@ const consistencyOn = new URLSearchParams(location.search).get('consistency') !=
 // changes a single wrong value, ?repair=off none.
 const repairMode = consistencyOn ? new URLSearchParams(location.search).get('repair') || 'triplets' : 'off';
 const repairOn = repairMode !== 'off';
+// Voices that don't fill the bar (placeNotationBar), ?voicefix=:
+//   'lead' (default): a merged second voice (overfull voices) and a missing
+//     rest at the start of a short voice;
+//   'all': the missing rest may also be anywhere else in the voice;
+//   'overfull' / 'short': only one kind; 'off': neither.
+// On the validation sets 'lead' and 'overfull' do best (PDMX rhythm 68.8 ->
+// 70.1 %); a rest anywhere fits wrong places by chance. 'lead' also fixes
+// off-beat chords after an unread rest (Gymnopédie's left hand).
+const voiceFix = new URLSearchParams(location.search).get('voicefix') || 'lead';
 
 function playable(tab, n, fret) {
   if (fret === 0) return true;
@@ -2079,6 +2088,50 @@ function placeNotationBar(b, L, events) {
     return Math.round(((t0 + ((x - x0) / (x1 - x0)) * (t1 - t0)) * 4)) / 4; // snap to 16ths
   };
   for (const v of voices.filter((v) => !full(v))) {
+    // A voice that doesn't fill its bar exactly often has a simple reason
+    // the reading missed:
+    //   short: one rest we didn't read (a quarter rest before an off-beat
+    //     chord, as in Gymnopédie's left hand): try it at the start of the
+    //     voice (with ?voicefix=all, also before any other event or at the end);
+    //   overfull: two voices with the same stem direction got merged (a
+    //     melody note held over the bar and a chord under it): from some
+    //     event on, the rest of the voice ends with the bar (right-aligned).
+    // Keep the candidate whose onsets lie closest to where the x positions
+    // put the events, if it agrees within half a beat per event on average
+    // and keeps the events in order; otherwise place by x alone.
+    const gap = L - v.sum;
+    if (voiceFix !== 'off' && Math.abs(gap) > 1e-6 && v.length && (voiceFix === 'all' || voiceFix === 'lead' || (voiceFix === 'short') === gap > 0)) {
+      const candidates = [];
+      if (gap > 0) {
+        for (let k = 0; k <= (voiceFix === 'lead' ? 0 : v.length); k++) {
+          let t = 0;
+          candidates.push(v.map((e, i) => { if (i === k) t += gap; const o = t; t += e.value; return o; }));
+        }
+      } else {
+        for (let k = 1; k < v.length; k++) {
+          let t = 0;
+          const on = v.map((e, i) => { if (i < k) { const o = t; t += e.value; return o; } return null; });
+          let end = L;
+          for (let i = v.length - 1; i >= k; i--) { end -= v[i].value; on[i] = end; }
+          candidates.push(on);
+        }
+      }
+      let best = null;
+      for (const on of candidates) {
+        if (on.some((o, i) => o < -1e-6 || o >= L - 1e-6 || (i && o < on[i - 1] - 1e-6))) continue;
+        const cost = on.reduce((c, o, i) => c + Math.abs(o - timeAt(v[i].x)), 0);
+        if (!best || cost < best.cost) best = { cost, on };
+      }
+      if (best && best.cost <= 0.5 * v.length) {
+        v.forEach((e, i) => (e.onset = best.on[i]));
+        v.restPlaced = true;
+        // Fret numbers at these x positions without a head of their own
+        // (placed below) share these onsets.
+        for (const e of v) map.push([e.x, e.onset]);
+        map.sort((a, c) => a[0] - c[0]);
+        continue;
+      }
+    }
     let prev = -Infinity;
     for (const e of v) {
       e.onset = Math.max(timeAt(e.x), prev);
