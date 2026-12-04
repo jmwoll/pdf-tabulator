@@ -1,6 +1,14 @@
 # pdf-tabulator
 
+> [!TIP]
+> ### 🎸 Try it out here: **[jmwoll.github.io/pdf-tabulator](https://jmwoll.github.io/pdf-tabulator/)**
+> Runs in your browser, nothing to install. Your PDF never leaves your machine.
+
 Hands-free scrolling for guitar tabs in PDF files.
+
+<p align="center">
+  <img src="assets/demo.gif" width="720" alt="pdf-tabulator following a guitar tab of Minuet in G: a red caret moves through the bars, the sounding notes light up, and the page scrolls to the next line on its own">
+</p>
 
 ## The problem
 
