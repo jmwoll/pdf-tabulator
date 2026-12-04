@@ -166,11 +166,11 @@ and to say `lost`.
 | … of which with a guitar track | from `PDMX.csv` `tracks` (programs 24–31) | 4,446 (3,437 without licence conflict, 1,322 guitar only), ~227 h at notated tempo | no | main symbolic set |
 | `ml/data/pdmx_rhythm_all/`, `pdmx_val/` | PDMX tab scores: PDF + MusicXML | 409 train pairs, 26 validation | no | **extracted score ↔ true score** pairs |
 | `ml/data/pieces/`, `ml/data/lily_rhythm/` | generated LilyPond pieces with per-note string, fret, bar, onset | 300 + 400 (unlimited via `gen_pieces.py`) | no (LilyPond writes MIDI) | exact labels, tab-specific material |
-| `example_tabs/` | 23 LilyPond pieces, PDF + MIDI | 23 | 1 (`ode_to_joy.wav`, synthetic) | smoke test |
+| `example_tabs/` | 23 LilyPond pieces, PDF + MIDI | 23 | no | smoke test |
 | `test/pdf_to_midi/` | real-world TablEdit PDFs + MIDI | 11 PDFs | 3 MP3 renders | test |
 | `additional_guitar_lib/` (local only) | Guitar Pro / TuxGuitar files | 8 `.gp`, 5 `.gpx`, 10 `.tg`, 12 PDF↔reference pairs | — | real guitar arrangements with articulations |
-| `additional_guitar_lib/` (local only) | recordings matching files we have as scores: fingerstyle videos with a `.gp` of the same arrangement (Tears in Heaven, Wish You Were Here, So Sick, Numb), Justin Johnson tab-sync videos, the user's own recordings (`recs_2025/`) | ~10 recordings | **real** | real-audio validation, small fine-tuning |
-| `test/take*.wav` | the user's play-along takes with their PDFs | 6 takes, 5 pieces (~10 min) | **real** | the benchmark (`take_bench.js`) |
+| `additional_guitar_lib/` (local only) | recordings of pieces we have as scores: fingerstyle and tab-sync videos, own recordings | ~10 recordings | **real** | real-audio validation, small fine-tuning |
+| `test/take*.wav` (local only) | own play-along takes with their PDFs | 6 takes, 5 pieces (~10 min) | **real** | the benchmark (`take_bench.js`) |
 
 Tools on this machine: PyTorch 2.8 with MPS, onnx/onnxruntime, Playwright (headless Chrome
 runs the app's pipeline: `ml/rhythm_extract.py`), LilyPond, ffmpeg, and one General MIDI
@@ -242,7 +242,7 @@ their first version:
 
 - the six takes in `test/` (and every new take saved with `saveTake()`);
 - the fingerstyle videos in the local library that have a matching `.gp` file, the
-  tab-sync videos, and the user's own recordings.
+  tab-sync videos, and other own recordings.
 
 Their labels come from an **offline** alignment (the whole recording, both directions,
 plus the learned audio encoder once it exists), checked by hand on a timeline, which is far
@@ -341,8 +341,8 @@ What this shows about the hand-written follower:
 
 **Realism check (synthetic vs real audio).** The same follower on the six real takes in
 `test/` and on simulated takes of the same pieces: on real takes, 2–39 % of detected onsets
-match no score event (39 % and 35 % on the two Gymnopédie takes, 4 % on Wonderful
-Tonight); on simulated takes 0–15 %. Real audio has many more onsets that are not notes of
+match no score event (39 % and 35 % on takes 4 and 4b, 4 % on take 1); on
+simulated takes 0–15 %. Real audio has many more onsets that are not notes of
 the score (fret noise, string squeaks, sympathetic ringing, the player's own variations).
 So the simulated takes are still **too easy**, and the numbers above are an upper bound on
 what the follower does with a real guitar. Next for the renderer: string and fret noise,
@@ -358,7 +358,9 @@ MusicXML with the extracted score as the model's input.
 
 `ml/play_real.py` runs the (hand-written) follower on real recordings of a tab: the six
 play-along takes in `test/` and ten videos from the local library whose PDF is the tab being
-played (four Kenneth Acoustic fingerstyle arrangements, six Justin Johnson pieces).
+played (fingerstyle arrangements and tab-sync videos). The recordings and their tabs are
+private and not in the repository: tabs from the author's own collection, across different
+genres, played on different guitars.
 
 **Where the player really is** comes from two independent offline alignments: (1) DTW of
 per-semitone pitch + onset features of the recording against a rendering of the extracted
@@ -375,37 +377,37 @@ plays at set (setting the app's default 100 instead changes nothing):
 
 | Recording | Trusted | Within 1 beat | > 4 beats off |
 |---|---|---|---|
-| take: Wonderful Tonight (E♭ tuning) | 98 % | 99 % | 0 % |
-| take: Oktober (two takes) | 57 / 94 % | 91 / 87 % | 0 % |
-| take: Un día de noviembre | 80 % | 89 % | 0 % |
-| take: Gymnopédie (two takes) | 69 / 76 % | 55 / 70 % | 12 / 4 % |
-| video: Tears in Heaven | 96 % | 86 % | 4 % |
-| video: Case of Gone | 73 % | 81 % | 4 % |
-| video: Midnight Groove | 84 % | 63 % | 15 % |
-| video: Blues Escape (12 min) | 74 % | 57 % | 15 % |
-| video: Spanish Shadows | 78 % | 46 % | 37 % |
-| video: Wish You Were Here | 92 % | 44 % | 43 % |
-| video: Blackwood Lullaby | 75 % | 41 % | 40 % |
-| video: Numb | 69 % | 32 % | 61 % |
-| video: So Sick | 84 % | 29 % | 71 % |
-| video: Hurt (Musicnotes PDF; the video is another arrangement) | 29 % | 45 % | 31 % |
+| take 1 (E♭ tuning) | 98 % | 99 % | 0 % |
+| take 2 / 2b | 57 / 94 % | 91 / 87 % | 0 % |
+| take 3 | 80 % | 89 % | 0 % |
+| take 4 / 4b | 69 / 76 % | 55 / 70 % | 12 / 4 % |
+| video 1 | 96 % | 86 % | 4 % |
+| video 2 | 73 % | 81 % | 4 % |
+| video 3 | 84 % | 63 % | 15 % |
+| video 4 (12 min) | 74 % | 57 % | 15 % |
+| video 5 | 78 % | 46 % | 37 % |
+| video 6 | 92 % | 44 % | 43 % |
+| video 7 | 75 % | 41 % | 40 % |
+| video 8 | 69 % | 32 % | 61 % |
+| video 9 | 84 % | 29 % | 71 % |
+| video 10 (the video is another arrangement than the PDF) | 29 % | 45 % | 31 % |
 
 Takes: 82 % within 1 beat on average; videos: 52 %. Simulated takes (step 1) said 92 % for a
 player "having a good day": they are far too easy, as the onset check already suggested.
-(`sosick_edit.pdf` didn't align: wrong tuning found, 14 % trusted; left out.)
+(One edited PDF didn't align: wrong tuning found, 14 % trusted; left out.)
 
-**Why the videos fail: bars that aren't there.** On So Sick, Numb and Wish You Were Here
+**Why the videos fail: bars that aren't there.** On video 9, video 8 and video 6
 the follower is exact for the first 50–170 s, then falls behind and never catches up. The
-extracted scores have more bars than the Guitar Pro files of the same arrangements (So Sick
-81 vs 76, Numb 97 vs 85, Wish You Were Here 83 vs 75; Tears in Heaven 91 vs 91, and that is
+extracted scores have more bars than the Guitar Pro files of the same arrangements (video 9
+81 vs 76, video 8 97 vs 85, video 6 83 vs 75; video 1 91 vs 91, and that is
 the video that works), and none of the scores has repeats. The extra bars are slivers about
 6 % of a bar wide with no notes, between a bar line and a **strum arrow** (or an arpeggio
 line) drawn through all six strings, which was read as a bar line too: an empty 4-beat bar.
 An arrow in the middle of a bar split it in two. The player passes a sliver in no time; the
 follower expects 4 beats at a steady tempo, won't jump ahead, and loses 4 beats at every
 one. Relaxing the follower's rules barely helped: without the tempo hold the videos got worse
-(44 % instead of 52 %), with a much cheaper jump ahead slightly better (55 %), and So Sick
-and Numb didn't change at all.
+(44 % instead of 52 %), with a much cheaper jump ahead slightly better (55 %), and video 9
+and video 8 didn't change at all.
 
 **Fixed in the extraction** (`detectBars` / `mergeSlivers` in `app.js`): a full-height
 stroke that widens into a head on both sides and tapers to a tip where it ends (above the
@@ -415,36 +417,36 @@ narrower than 3 string spacings joins its neighbour; an empty first bar much nar
 the row's other bars is the label area (clef) followed by an arpeggio line. The tests that
 keep real bar lines: a bar line joining the notation staff runs on past the widening (a
 tie crossing it), and fret numbers touching a bar line end as wide as they are (no taper).
-Bar counts now match the Guitar Pro files: So Sick 75 vs 76, Numb 85, Wish You Were Here
-75, Tears in Heaven 91. `validate.html`: 9 of 65 PDFs change, rhythm equal or better on all
-(Let Her Go +4 points, Numb, Wish You Were Here +2, others +1 or ±1 duration), recall and
+Bar counts now match the Guitar Pro files: video 9 75 vs 76, video 8 85, video 6
+75, video 1 91. `validate.html`: 9 of 65 PDFs change, rhythm equal or better on all
+(one PDF +4 points, videos 6 and 8 +2, others +1 or ±1 duration), recall and
 precision unchanged.
 
 The follower on the videos after the fix (takes unchanged, 82 %):
 
 | Video | Within 1 beat (before → after) | > 4 beats off |
 |---|---|---|
-| So Sick | 29 → **81 %** | 71 → 8 % |
-| Wish You Were Here | 44 → **85 %** | 43 → 0 % |
-| Blackwood Lullaby | 41 → **65 %** | 40 → 11 % |
-| Blues Escape | 57 → 64 % | 15 → 9 % |
-| Tears in Heaven | 86 → 86 % | 4 → 4 % |
-| Case of Gone | 81 → 74 % | 4 → 11 % |
-| Midnight Groove | 63 → 62 % | 15 → 14 % |
-| Spanish Shadows | 46 → 46 % | 37 → 36 % |
-| Numb | 32 → 30 % | 61 → 63 % |
-| Hurt (other arrangement) | 45 → 62 % | 31 → 5 % |
+| video 9 | 29 → **81 %** | 71 → 8 % |
+| video 6 | 44 → **85 %** | 43 → 0 % |
+| video 7 | 41 → **65 %** | 40 → 11 % |
+| video 4 | 57 → 64 % | 15 → 9 % |
+| video 1 | 86 → 86 % | 4 → 4 % |
+| video 2 | 81 → 74 % | 4 → 11 % |
+| video 3 | 63 → 62 % | 15 → 14 % |
+| video 5 | 46 → 46 % | 37 → 36 % |
+| video 8 | 32 → 30 % | 61 → 63 % |
+| video 10 (other arrangement) | 45 → 62 % | 31 → 5 % |
 | **Mean** | **52 → 66 %** | **32 → 16 %** |
 
-Case of Gone's only bar change is correct (a strum arrow that split bar 33); why it lost 7
-points isn't clear yet. Numb now has the right bars but still fails, for a different reason:
+Video 2's only bar change is correct (a strum arrow that split bar 33); why it lost 7
+points isn't clear yet. Video 8 now has the right bars but still fails, for a different reason:
 the follower's alignment finds the right place (its final alignment has beat 132.5 at 72 s,
 truth 132), but live it chooses a position behind, because it penalises positions far ahead
 of where its own (too slow, ♩96 vs ♩110) tempo says the player is, and being behind keeps
-the tempo slow. With that penalty much cheaper (`AHEAD` 0.2 → 0.02), Numb goes to 58 % and
-the videos to 70 % (takes 82 → 81 %, Gymnopédie 2 −3, Hurt −11); not changed yet.
+the tempo slow. With that penalty much cheaper (`AHEAD` 0.2 → 0.02), video 8 goes to 58 % and
+the videos to 70 % (takes 82 → 81 %, take 4b −3, video 10 −11); not changed yet.
 
-Other failures: the tuning shift found wrong (Hurt: −3 vs −1), and the Gymnopédie takes,
+Other failures: the tuning shift found wrong (video 10: −3 vs −1), and takes 4 and 4b,
 whose onsets are 35–39 % unmatched.
 
 For the ML follower this means: train with extraction errors in the score (empty and split
@@ -511,7 +513,7 @@ with the caret where the automatic alignment says the player is. Clicking where 
 really is adds a correction (the alignment's points within 1.5 s give way); Save writes
 `ml/data/play/real/<name>.review.json`. `play_real.py` and `play_calibrate.py` then use the
 corrected positions as the truth and score only the stretches listened to. Suggested first:
-So Sick, Tears in Heaven, Numb, and two of your takes.
+videos 1, 8 and 9, and two of the takes.
 
 ## Plan step 2: the onset net inside the current follower
 
@@ -538,7 +540,7 @@ peaks of `g` over 0.5 (50 ms apart), judged 3 frames later instead of 7, with `o
 little credit for `fr`) as the pitch evidence instead of the harmonic sums. With the net the
 follower may jump ahead cheaply (`AHEAD` 0.02 instead of 0.2) and has no drag penalty: its
 evidence is good enough, and those rules kept it stuck behind after a wrong early tempo
-(Tears in Heaven: the extraction puts the opening pickup a bar before the first downbeat,
+(video 1: the extraction puts the opening pickup a bar before the first downbeat,
 the follower estimated twice the tempo and sat at beat 7 for 60 s). The same relaxation
 makes the flux follower slightly *worse* (72 → 70 %), so it belongs with the net.
 
@@ -557,27 +559,27 @@ flux precision 84 %, recall 72 %, F1 77 %; net 94 %, 90 %, **92 %**.
 
 | Recording | Flux | Net |
 |---|---|---|
-| take: Wonderful Tonight | 99 % | 99 % |
-| take: Oktober / Oktober 2 | 91 / 87 % | **100** / 87 % |
-| take: Gymnopédie / Gymnopédie 2 | 55 / 70 % | **96 / 87 %** |
-| take: Un día de noviembre | 89 % | 60 % |
-| So Sick | 81 % | **98 %** |
-| Numb | 30 % | **78 %** |
-| Tears in Heaven | 86 % | 85 % |
-| Wish You Were Here | 85 % | 74 % |
-| Midnight Groove | 62 % | **94 %** |
-| Blackwood Lullaby | 65 % | **87 %** |
-| Blues Escape | 64 % | 51 % |
-| Case of Gone | 74 % | **90 %** |
-| Spanish Shadows | 46 % | **87 %** |
-| Hurt (other arrangement) | 62 % | 62 % |
+| take 1 | 99 % | 99 % |
+| take 2 / take 2b | 91 / 87 % | **100** / 87 % |
+| take 4 / take 4b | 55 / 70 % | **96 / 87 %** |
+| take 3 | 89 % | 60 % |
+| video 9 | 81 % | **98 %** |
+| video 8 | 30 % | **78 %** |
+| video 1 | 86 % | 85 % |
+| video 6 | 85 % | 74 % |
+| video 3 | 62 % | **94 %** |
+| video 7 | 65 % | **87 %** |
+| video 4 | 64 % | 51 % |
+| video 2 | 74 % | **90 %** |
+| video 5 | 46 % | **87 %** |
+| video 10 (other arrangement) | 62 % | 62 % |
 | **Takes / videos / all** | **82 / 66 / 72 %** | **88 / 81 / 83 %** |
 
 More than 4 beats off: 11 → 7 % of the time. So yes: trained on simulated takes only, the
 net transfers to real recordings, and the follower gets clearly better, most on the videos
 where the flux detector struggled (dense fingerstyle, percussion, legato).
 
-Still worse with the net: Un día (60 %), Wish You Were Here (74 %), Blues Escape (51 %).
+Still worse with the net: take 3 (60 %), video 6 (74 %), video 4 (51 %).
 In all three the alignment again loses the place early or locks to double tempo; the net's
 pitch evidence there looks right. That is the hand-written decision layer (tempo estimate,
 when to trust a jump) — what the tracker (plan step 3) is meant to replace.
@@ -617,19 +619,19 @@ is asked for; `?onsets=flux` or a failed load falls back to the flux detector (t
 then says "(flux)"). Frames go through the stream: every 4 frames one run annotates them,
 and they reach the follower in order, so the follower hears a frame 2–5 frames (23–58 ms)
 after it was played, and judges an onset 3 frames later. The live stream's outputs equal the
-offline run (max difference 1e-6 over So Sick).
+offline run (max difference 1e-6 over video 9).
 
 **Measured live** (headless Chrome, the real AudioWorklet path, a recording played with
 `?listen=`, caret sampled 4× a second for 100 s against the truth):
 
 | Recording | Flux | Net |
 |---|---|---|
-| So Sick | 89 % within 1 beat | **97 %** |
-| Spanish Shadows | 69 % | **88 %** |
-| take: Gymnopédie (48 s) | 56 % | **96 %** |
-| Tears in Heaven | 74 % | 69 % |
+| video 9 | 89 % within 1 beat | **97 %** |
+| video 5 | 69 % | **88 %** |
+| take 4 (48 s) | 56 % | **96 %** |
+| video 1 | 74 % | 69 % |
 
-These match the offline runs. Tears in Heaven is the slow start described above (the
+These match the offline runs. Video 1 is the slow start described above (the
 extraction puts the opening pickup a bar early): over the first 100 s the net follower is
 behind for a while; over the whole recording both are about 85 %.
 

@@ -17,16 +17,60 @@ every time you reach the end of what's on screen. Take a tab laid out like this:
 
 Either way, your hands have to leave the guitar mid-song.
 
-## The goal
+## What it does
 
-pdf-tabulator should let a guitar player:
+pdf-tabulator is a web app: open `index.html` and drop in a PDF with guitar tab
+(standard notation + tab, or tab only). It reads the tab from the PDF itself
+(staffs, bars, fret numbers, rhythm, repeats) and then offers:
 
-1. **Load a PDF** containing a guitar tab.
-2. **Start playing** from any position within the tab.
-3. **Let the software follow along:** pdf-tabulator works out where in the tab
-   the player currently is and **scrolls automatically** at the right moment,
-   so the upcoming bars are always visible.
+- **Play along**: it listens to your guitar through the microphone, works out
+  where in the tab you are, and scrolls so the upcoming bars are always in view.
+  A caret marks your position and the sounding notes light up.
+- **Play**: plays the tab back at a tempo you choose, with the same caret and
+  scrolling, to hear how a piece goes.
+- **Voice control**: say "next" / "previous" to move a line, "page" /
+  "previous page" to move a page (the arrow keys and PageUp/PageDown do the
+  same).
+- **Download MIDI** of what was read from the PDF.
 
-## Status
+Everything runs in the browser: the PDF and the microphone audio never leave
+your machine. Small neural nets (fret digits, rhythm, note onsets) run locally
+with onnxruntime-web.
 
-Early planning. Nothing is implemented yet.
+It works best on PDFs exported from notation software (Guitar Pro, MuseScore,
+TablEdit, LilyPond, …). Scanned tabs work less well. It has been tested on
+several of the author's own tabs across different genres, played on different
+guitars.
+
+## Running it
+
+It is a static page with no build step. Serve the folder with any web server,
+for example:
+
+```bash
+python3 -m http.server 8765
+```
+
+and open <http://localhost:8765/>. `example_tabs/` has public-domain tabs to try
+it with.
+
+## Repository
+
+- `index.html`, `app.js`, `voice.js`: the app.
+- `validate.html`: checks the PDF → MIDI conversion against reference MIDI files.
+- `example_tabs/`: public-domain example tabs (PDF + MIDI + LilyPond source, CC0).
+- `ml/`: training code and the trained nets the app loads (`ml/model/`); see
+  `ml/README.md`.
+- `docs/`: design notes and results for the ML parts.
+
+## Credits
+
+The nets in `ml/model/` were trained partly on
+[PDMX](https://github.com/pnlong/PDMX) (CC BY 4.0) by Phillip Long, Zachary
+Novack, Taylor Berg-Kirkpatrick and Julian McAuley. Credits and citations are in
+`ml/README.md`. PDFs are read with [pdf.js](https://mozilla.github.io/pdf.js/).
+
+## License
+
+[GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-or-later). The example
+tabs in `example_tabs/` are public domain (CC0), see `example_tabs/README.md`.

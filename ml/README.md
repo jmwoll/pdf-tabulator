@@ -81,10 +81,27 @@ The PDFs come from PDMX's `pdf.tar.gz` (9.6 GB); only the 987 tab scores
 Which scores those are comes from scanning `mxl.tar.gz` (1.9 GB) for
 `<sign>TAB</sign>`; `usable_tab_pdfs.json` lists the ones whose PDF has text
 fret numbers for at least 80 % of the MusicXML's frets and whose license
-metadata has no conflict (`license_conflict` in `PDMX.csv`). PDMX is
-CC BY 4.0: credit it (Long, Novack, Berg-Kirkpatrick, McAuley: "PDMX: A
-Large-Scale Public Domain MusicXML Dataset for Symbolic Music Processing",
-ICASSP 2025) wherever the trained net is published.
+metadata has no conflict (`license_conflict` in `PDMX.csv`).
+
+**PDMX license and credit.** The PDMX dataset is released under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) (see its
+[Zenodo record](https://zenodo.org/records/15571083); the MIT license in the
+[PDMX repository](https://github.com/pnlong/PDMX) covers its code). The scores
+in it are ones their MuseScore uploaders marked public domain; for 12 % of them
+that public label disagrees with the file's own copyright metadata, and the PDMX
+authors recommend the `no_license_conflict` subset. We only use scores from that
+subset (the 783 used here are marked CC0 (732) or public domain (51)). All three committed nets were trained partly on PDMX scores
+(`digit-net.json`: fret glyphs; `rhythm-net.onnx`: bars ↔ MusicXML onsets;
+`onset-net.onnx`: simulated takes rendered from PDMX tab scores), so wherever
+they are published, credit PDMX as its authors ask, citing both papers:
+
+- Phillip Long, Zachary Novack, Taylor Berg-Kirkpatrick, Julian McAuley:
+  "PDMX: A Large-Scale Public Domain MusicXML Dataset for Symbolic Music
+  Processing", ICASSP 2025, doi:10.1109/ICASSP49660.2025.10890217
+  ([arXiv:2409.10831](https://arxiv.org/abs/2409.10831)).
+- Weihan Xu, Julian McAuley, Taylor Berg-Kirkpatrick, Shlomo Dubnov, Hao-Wen
+  Dong: "Generating Symbolic Music from Natural Language Prompts using an
+  LLM-Enhanced Dataset", arXiv:2410.02084 (2024).
 
 ## Rhythm net
 

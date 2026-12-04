@@ -58,7 +58,7 @@ Chrome only).
 ### The training data: generate it, don't just pair it
 
 The PDF ↔ MIDI pairs are weak labels: MIDI has no positions, no string/fret, repeats
-unrolled, several references cover only part of the piece (Strawberry Fields: 38 reference
+unrolled, several references cover only part of the piece (one: 38 reference
 notes vs. 436 in the PDF), and there are only 34 of them. Too few and too loose to train on
 directly — but ideal as the **test set** (that's what `validate.html` does).
 
@@ -143,9 +143,8 @@ Held-out generated data (never trained on):
 the templates handle badly.)
 
 `validate.html` (real PDFs + LilyPond examples), net vs. templates: 2523 vs. 2517 reference
-notes found and 11 fewer extra notes; precision up on StrawberryFields (89 → 94 %),
-aint_misbehavin (59 → 62 %), cpoho (86 → 88 %), chromablues (97 → 98 %); recall up on etude1
-(87 → 89 %); every other row unchanged, no regressions.
+notes found and 11 fewer extra notes; precision up on four PDFs (89 → 94 %,
+59 → 62 %, 86 → 88 %, 97 → 98 %); recall up on one (87 → 89 %); every other row unchanged, no regressions.
 
 What this tells us:
 
@@ -222,10 +221,10 @@ local library. Weakest now: rhythm and durations (often 12–60 % on real PDFs),
 alternate tunings (the tab ↔ notation cross-check doesn't know about them), and precision on
 some engravings (~50 % on Guitar Pro exports).
 
-New data on the way: **PDMX**, a CC0 collection of MuseScore scores, each as MusicXML (exact
+New data on the way: **PDMX**, a collection of public-domain MuseScore scores (dataset CC BY 4.0, see `ml/README.md`), each as MusicXML (exact
 strings, frets, durations, voices) plus a PDF; about a thousand of them have a TAB staff. That
 is real engraving with exact ground truth, which neither generator can provide. Use only scores
-whose licence field allows it.
+without a licence conflict (PDMX's `no_license_conflict` subset).
 
 1. **Read the PDF's vector layer before reading pixels.** Many PDFs (Guitar Pro, MuseScore,
    TablEdit, LilyPond) store fret numbers as text with exact positions, and notation symbols as
@@ -260,7 +259,7 @@ whose licence field allows it.
 7. **Infrastructure.** Validation that runs without the browser pane (a headless browser run),
    with results per engraver family (TablEdit, Guitar Pro, MuseScore, LilyPond, scans);
    training in PyTorch with ONNX export once models grow; one written rule for which sources
-   may train (generated data, CC0 PDMX) and which only validate (the local library).
+   may train (generated data, PDMX without licence conflicts) and which only validate (the local library).
 
 Suggested order: 1 + 5 first (vector-layer check, PDMX as a validation set, digit net
 retrained), 2 in parallel (no data needed), then 3 + 4 (detector and rhythm model), where the

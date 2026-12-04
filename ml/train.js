@@ -210,8 +210,8 @@ function syntheticStrip(rng) {
 }
 
 // ---------------------------------------------------------------------------
-// Third source: real MuseScore engravings from PDMX (public-domain / CC0
-// scores, dataset CC BY 4.0; see README). In these PDFs every fret number is
+// Third source: real MuseScore engravings from PDMX (public-domain
+// scores, dataset CC BY 4.0; see ml/README.md). In these PDFs every fret number is
 // a text item, so pdf.js gives its value and box. A text item that is all
 // digits and sits centred on a line of a detected TAB staff is a fret number;
 // candidates in it get its digits like with the LilyPond links. Candidates

@@ -1,4 +1,7 @@
-test/
+# Local test material (takes, tabs, test/takes.json); only the bench scripts are shared.
+test/*
+!test/take_bench.js
+!test/playalong_bench.js
 .DS_Store
 ml/data/
 additional_guitar_lib/
