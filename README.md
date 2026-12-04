@@ -54,6 +54,16 @@ python3 -m http.server 8765
 and open <http://localhost:8765/>. `example_tabs/` has public-domain tabs to try
 it with.
 
+### GitHub Pages
+
+The app is published straight from the `main` branch, with no build step: the
+repository root is the site. `.nojekyll` tells GitHub Pages to serve the files as
+they are instead of running them through Jekyll. To set it up once: in the
+repository's **Settings → Pages**, under **Build and deployment**, choose
+**Source: Deploy from a branch**, **Branch: `main`**, folder **`/ (root)`**, and
+save. Every push to `main` then updates the site at
+<https://jmwoll.github.io/pdf-tabulator/> within a minute or two.
+
 ## Repository
 
 - `index.html`, `app.js`, `voice.js`: the app.
