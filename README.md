@@ -36,9 +36,6 @@ pdf-tabulator is a web app: open `index.html` and drop in a PDF with guitar tab
   A caret marks your position and the sounding notes light up.
 - **Play**: plays the tab back at a tempo you choose, with the same caret and
   scrolling, to hear how a piece goes.
-- **Voice control**: say "next" / "previous" to move a line, "page" /
-  "previous page" to move a page (the arrow keys and PageUp/PageDown do the
-  same).
 - **Download MIDI** of what was read from the PDF.
 
 Everything runs in the browser: the PDF and the microphone audio never leave
@@ -74,7 +71,7 @@ save. Every push to `main` then updates the site at
 
 ## Repository
 
-- `index.html`, `app.js`, `voice.js`: the app.
+- `index.html`, `app.js`: the app.
 - `validate.html`: checks the PDF → MIDI conversion against reference MIDI files.
 - `example_tabs/`: public-domain example tabs (PDF + MIDI + LilyPond source, CC0).
 - `ml/`: training code and the trained nets the app loads (`ml/model/`); see
