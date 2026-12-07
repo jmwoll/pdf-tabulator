@@ -29,7 +29,9 @@
   \layout { indent = 0 }
 }
 
+% Repeats are played out in the MIDI, as the app plays them.
 \score {
+  \unfoldRepeats
   \new Staff \with { midiInstrument = "acoustic guitar (steel)" } <<
     \global
     \new Voice { \melody }

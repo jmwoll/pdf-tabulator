@@ -18,6 +18,7 @@ const PAIRS = [
     'frere_jacques', 'yankee_doodle', 'mountain_king', 'eine_kleine_nachtmusik', 'deck_the_halls',
     'we_wish_you', 'joy_to_the_world', 'row_your_boat', 'mary_had_a_little_lamb', 'london_bridge',
     'happy_birthday', 'twinkle_twinkle_jazz', 'ode_to_joy_ver2',
+    'bourree_e_minor', 'lagrima', 'romanza', 'gymnopedie_1', 'air_on_the_g_string',
   ].map((name) => ({ dir: 'example_tabs/', midi: `${name}.mid`, pdfs: [`${name}.pdf`] })),
 ];
 
