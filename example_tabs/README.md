@@ -53,6 +53,26 @@ chord; the others are melody only.
 | `when_the_saints` | Traditional spiritual | C major, 4/4 | melody | 3-beat pickup, ties |
 | `yankee_doodle` | Traditional (18th century) | G major, 2/4 | melody | 2/4, dotted 8th + 16th |
 
+### More challenging pieces
+
+Full fingerstyle pieces for after the simple ones: real guitar repertoire, or
+arrangements with melody, bass and inner voices on one guitar, using more of
+the fretboard. The notes were checked against editions from the Mutopia
+Project; the arrangements were made for this project.
+
+| Piece | Composer / origin | Key, time | Texture | Also tests |
+|---|---|---|---|---|
+| `air_on_the_g_string` | J. S. Bach (1685–1750), Orchestral Suite No. 3, BWV 1068 | D major, 4/4 | melody + walking bass in octave leaps | repeat signs, 16th and 32nd notes, ties |
+| `bourree_e_minor` | J. S. Bach (1685–1750), Lute Suite BWV 996 | E minor, 2/2 | two-part counterpoint | cut time, pickup, 49 bars (repeats written out) |
+| `gymnopedie_1` | Erik Satie (1866–1925), 1888 — first strophe | D major, 3/4 | melody + bass + held chords | ties across bars, chords on beat 2 |
+| `lagrima` | Francisco Tárrega (1852–1909) | E major / E minor, 3/4 | melody + bass + inner voice | key changes, up to the 12th fret |
+| `romanza` | Anonymous (Spain, 19th century), "Spanish Romance" | E minor / E major, 3/4 | triplet arpeggios over held bass | triplets throughout, barre shapes to the 12th fret |
+
+The Air on the G String is a fingerstyle arrangement: the violin melody an
+octave down on the top strings, over Bach's walking bass. Where the melody
+holds a note the bass keeps the original's octave leaps in eighths (D d C♯ c♯
+B b A a); under the fast melody it walks in quarters. Both halves repeat.
+
 The jazz version of Twinkle, Twinkle is a chord-melody arrangement: every
 melody note is the top note of its own chord (C6, Cmaj7, Dm7, G13, …), with
 chromatic diminished passing chords, a backdoor B♭7, a ii–V–i into A minor
